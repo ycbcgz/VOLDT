@@ -1,20 +1,9 @@
 #!/usr/bin/env python3
 """Pilotage local d'un chargeur portable Voldt (appareil Tuya, protocole local 3.5), sans cloud.
+Local control of a Voldt portable EV charger (Tuya device, local protocol 3.5), no cloud.
+Langue / language : --lang fr|en, « langue » dans voldt.json, ou variable VOLDT_LANG.
 
-Commandes :
-  serve             service : charge uniquement en heures creuses + page web de pilotage
-  scan              trouve l'identifiant et la version du chargeur sur le réseau local
-  status            état du chargeur (--json pour les points de données bruts)
-  watch             mesures en direct (tension, courant, puissance, énergie) ; Ctrl+C pour quitter
-  start | stop      démarre / arrête la charge
-  amps N            règle le courant de charge (8, 10, 13 ou 16 A)
-  tarif             affiche HP/HC maintenant et les prochains changements (vérifier sa configuration)
-
-Paramètres : fichier voldt.json (voir voldt.example.json), remplaçables par --ip/--id/--key/--version
-ou par les variables d'environnement VOLDT_IP / VOLDT_ID / VOLDT_KEY / VOLDT_VERSION.
-
-Le chargeur n'accepte en général qu'une connexion locale à la fois : quand le service tourne,
-piloter par sa page web (ou son API) plutôt qu'avec start / stop / amps.
+Voir EPILOG_FR / EPILOG_EN plus bas (ou « voldt.py --help »).
 """
 import argparse
 import base64
@@ -36,13 +25,42 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 try:
     import tinytuya
 except ImportError:
-    sys.exit("Module tinytuya manquant : pip install -r requirements.txt")
+    sys.exit("Module tinytuya manquant / missing: pip install -r requirements.txt")
 try:
     from zoneinfo import ZoneInfo
 except ImportError:
-    sys.exit("Python 3.9 ou plus récent requis (zoneinfo)")
+    sys.exit("Python 3.9+ requis / required (zoneinfo)")
 
 log = logging.getLogger("voldt")
+
+# ---------------------------------------------------------------------------------------------
+# Langue de l'interface (fr / en)
+# ---------------------------------------------------------------------------------------------
+LANG = "fr"
+
+
+def T(fr, en):
+    """Texte dans la langue choisie."""
+    return en if LANG == "en" else fr
+
+
+def norm_lang(value):
+    v = str(value or "").strip().lower()
+    return "en" if v.startswith("en") else "fr" if v.startswith("fr") else None
+
+
+def set_lang(value):
+    global LANG
+    LANG = norm_lang(value) or LANG
+
+
+def default_lang():
+    """VOLDT_LANG, sinon la langue du système (LC_ALL, LC_MESSAGES, LANG), sinon l'anglais."""
+    for var in ("VOLDT_LANG", "LC_ALL", "LC_MESSAGES", "LANG"):
+        lang = norm_lang(os.environ.get(var))
+        if lang:
+            return lang
+    return "en"
 
 # ---------------------------------------------------------------------------------------------
 # Points de données (DP) Tuya du chargeur (catégorie qccdz)
@@ -61,14 +79,19 @@ AMPS = (8, 10, 13, 16)
 FREE = "charger_free"
 CHARGING = "charger_charging"
 STATES = {
-    "charger_free": "libre (voiture débranchée)",
-    "charger_insert": "voiture branchée",
-    "charger_wait": "en attente",
-    "charger_charging": "en charge",
-    "charger_pause": "en pause",
-    "charger_end": "charge terminée",
-    "charger_fault": "défaut",
+    "charger_free": ("libre (voiture débranchée)", "idle (car unplugged)"),
+    "charger_insert": ("voiture branchée", "car plugged in"),
+    "charger_wait": ("en attente", "waiting"),
+    "charger_charging": ("en charge", "charging"),
+    "charger_pause": ("en pause", "paused"),
+    "charger_end": ("charge terminée", "charge complete"),
+    "charger_fault": ("défaut", "fault"),
 }
+
+
+def state_label(st):
+    v = STATES.get(st)
+    return T(*v) if v else st
 
 # Rythmes du service
 POLL = 10           # s entre deux lectures (cas général)
@@ -169,13 +192,13 @@ class Charger:
             r = self.dev.set_multiple_values({str(k): v for k, v in values.items()})
             if isinstance(r, dict) and ("Error" in r or "Err" in r):
                 self.close()
-                return False, f"refusé par le chargeur : {r.get('Error') or r.get('Err')}"
+                return False, T("refusé par le chargeur : ", "refused by the charger: ") + str(r.get('Error') or r.get('Err'))
             for k, v in values.items():
                 self.dps[str(k)] = v
-            return True, "envoyé"
+            return True, T("envoyé", "sent")
         except Exception as e:
             self.close()
-            return False, f"chargeur injoignable : {e}"
+            return False, T("chargeur injoignable : ", "charger unreachable: ") + str(e)
 
     def send_checked(self, values, dp, expected):
         """Le chargeur acquitte même ce qu'il ignore : on relit la valeur avant de dire « appliqué »."""
@@ -185,8 +208,10 @@ class Charger:
         for _ in range(3):
             time.sleep(2)
             if self.poll() and self.dps.get(dp) == expected:
-                return True, "appliqué"
-        return False, f"ignoré par le chargeur (valeur lue : {self.dps.get(dp)})"
+                return True, T("appliqué", "applied")
+        return False, T("non appliqué : valeur relue {} (ordre ignoré par le chargeur, ou annulé par un autre pilotage : "
+                        "appli, autre service…)", "not applied: value read back {} (command ignored by the charger, or "
+                        "overridden by another controller: app, other service…)").format(self.dps.get(dp))
 
     def start(self, check=True):
         # Comme l'appli : mode « charge immédiate » ET marche dans le même message.
@@ -200,7 +225,7 @@ class Charger:
 
     def set_amps(self, a):
         if a not in AMPS:
-            return False, f"courant refusé (paliers : {', '.join(map(str, AMPS))} A)"
+            return False, T("courant refusé (paliers : {} A)", "current refused (allowed: {} A)").format(", ".join(map(str, AMPS)))
         return self.send_checked({DP_CUR_SET: a}, DP_CUR_SET, a)
 
     def rediscover(self):
@@ -212,7 +237,7 @@ class Charger:
             return
         ip = (found or {}).get("ip")
         if ip and ip != self.ip:
-            log.info("chargeur retrouvé à une nouvelle adresse : %s (avant %s)", ip, self.ip)
+            log.info(T("chargeur retrouvé à une nouvelle adresse : %s (avant %s)", "charger found at a new address: %s (was %s)"), ip, self.ip)
             self.ip = ip
             self.close()
 
@@ -248,27 +273,33 @@ def _plage(s):
             raise ValueError
         a, b = ha * 60 + ma, hb * 60 + mb
     except Exception:
-        raise ValueError(f"plage d'heures creuses illisible : {s!r} (attendu « HH:MM-HH:MM », ex. « 22:00-06:00 »)")
+        raise ValueError(T("créneau d'heures creuses illisible : {!r} (attendu « HH:MM-HH:MM », ex. « 22:00-06:00 »)",
+                           "unreadable off-peak time slot: {!r} (expected \"HH:MM-HH:MM\", e.g. \"22:00-06:00\")").format(s))
     if a == b or (a, b) == (0, 1440):
-        raise ValueError(f"plage d'heures creuses {s!r} : journée entière ou vide, utiliser week_end / jours_feries "
-                         "ou retirer la plage")
+        raise ValueError(T("créneau d'heures creuses {!r} : début et fin identiques ou journée entière "
+                           "(pour des journées entières, cocher week-ends / jours fériés)",
+                           "off-peak time slot {!r}: same start and end, or whole day "
+                           "(for whole days, tick weekends / public holidays)").format(s))
     return a, b
 
 
 class Tarif:
     """Règle HP/HC lue dans la section "heures_creuses" de la configuration :
-    plages (toute l'année), saisons (plages propres à certains mois), week_end, jours_feries, fuseau."""
+    plages (créneaux d'heures creuses, tous les jours), week_end, jours_feries, fuseau."""
 
     def __init__(self, cfg):
         hc = cfg.get("heures_creuses") or {}
+        if hc.get("saisons"):
+            raise ValueError(T("« saisons » n'est plus pris en charge : indiquer les créneaux dans « plages »",
+                               "\"saisons\" is no longer supported: list the time slots in \"plages\""))
         self.plages = [_plage(p) for p in hc.get("plages", [])]
-        self.saisons = [(set(s["mois"]), [_plage(p) for p in s.get("plages", [])]) for s in hc.get("saisons", [])]
         self.week_end = bool(hc.get("week_end"))
         self.feries = bool(hc.get("jours_feries"))
         self.tz = ZoneInfo(hc.get("fuseau", "Europe/Paris"))
         self._hol = {}
-        if not self.plages and not self.saisons and not self.week_end:
-            raise ValueError("aucune heure creuse définie dans la configuration (section heures_creuses)")
+        if not self.plages and not self.week_end:
+            raise ValueError(T("aucune heure creuse définie dans la configuration (section heures_creuses)",
+                               "no off-peak hours defined in the configuration (heures_creuses section)"))
 
     def is_hc(self, ts=None):
         dt = datetime.datetime.fromtimestamp(time.time() if ts is None else ts, self.tz)
@@ -279,9 +310,8 @@ class Tarif:
                 self._hol[dt.year] = holidays(dt.year)
             if dt.date() in self._hol[dt.year]:
                 return True
-        plages = next((p for mois, p in self.saisons if dt.month in mois), self.plages)
         m = dt.hour * 60 + dt.minute
-        return any((a <= m < b) if a < b else (m >= a or m < b) for a, b in plages)
+        return any((a <= m < b) if a < b else (m >= a or m < b) for a, b in self.plages)
 
     def next_change(self, ts=None):
         """Heure du prochain changement HP ↔ HC (recherche minute par minute, 8 jours au plus)."""
@@ -298,6 +328,10 @@ class Tarif:
         if not ts:
             return "—"
         dt = datetime.datetime.fromtimestamp(ts, self.tz)
+        if LANG == "en":
+            return "%s %d %s %s" % (("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")[dt.weekday()], dt.day,
+                                    ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")[dt.month - 1],
+                                    dt.strftime("%H:%M"))
         return ("lun.", "mar.", "mer.", "jeu.", "ven.", "sam.", "dim.")[dt.weekday()] + dt.strftime(" %d/%m %H:%M")
 
 
@@ -343,7 +377,8 @@ class Pilote:
             self.state.update(kw)
             self._save()
 
-    def event(self, msg, *args):
+    def event(self, fr, en, *args):
+        msg = T(fr, en)
         text = msg % args if args else msg
         log.info(text)
         self.events.appendleft((time.time(), text))
@@ -371,7 +406,8 @@ class Pilote:
                 return 3, False  # échec isolé (Wi-Fi) : nouvel essai rapide avant de conclure « hors ligne »
             if not ok:
                 if self.online:
-                    self.event("chargeur hors ligne (débranché, ailleurs ou injoignable)")
+                    self.event("chargeur hors ligne (débranché, ailleurs ou injoignable)",
+                               "charger offline (unplugged, elsewhere or unreachable)")
                 self.online = False
                 # un chargeur rebranché redémarre en charge immédiate : l'ancien état ne vaut plus rien
                 self.c.dps.pop(DP_STATE, None)
@@ -379,7 +415,7 @@ class Pilote:
                 self.last_state = None
                 return OFFLINE_RETRY, self.fails % 60 == 3  # recherche au 3e échec puis toutes les ~5 min
             if not self.online:
-                self.event("chargeur en ligne (%s)", self.c.ip)
+                self.event("chargeur en ligne (%s)", "charger online (%s)", self.c.ip)
             self.online = True
             self.last_online = time.time()
             self.rules()
@@ -396,7 +432,8 @@ class Pilote:
         st, sw = d.get(DP_STATE), d.get(DP_SWITCH)
         prev_state, self.last_state = self.last_state, st
         if st != prev_state:
-            self.event("état : %s, marche : %s", STATES.get(st, st), sw)
+            self.event("état : %s, marche : %s", "state: %s, switch: %s", state_label(st),
+                       T("oui", "on") if sw is True else T("non", "off") if sw is False else "?")
         if st == FREE and self.state["manual_stop"]:
             self._set(manual_stop=False)  # voiture débranchée : l'arrêt manuel ne vaut que pour cette charge
         guard, was_guard = self.hp_guard(), self.was_guard
@@ -413,7 +450,8 @@ class Pilote:
                     or (sw is True and now - self.hp_try >= RETRY):
                 self.hp_try = now
                 ok, msg = self.c.stop(check=False)
-                self.event("heures pleines : arrêt %s (%s)", "de la charge" if sw is True else "préventif", msg)
+                self.event("heures pleines : arrêt %s (%s)", "peak hours: %s stop (%s)",
+                           T("de la charge", "charging") if sw is True else T("préventif", "preventive"), msg)
                 if ok and not self.state["manual_stop"]:  # après un arrêt manuel : coupure sans reprise prévue
                     self._set(paused=True)
             elif sw is False and st == FREE and not self.state["paused"]:
@@ -426,13 +464,14 @@ class Pilote:
             elif now - self.hc_try >= RETRY:
                 self.hc_try = now
                 ok, msg = self.c.start(check=False)
-                self.event("%s : reprise de la charge (%s)", "heures creuses" if self.state["hc_only"] else "mode désactivé", msg)
+                self.event("%s : reprise de la charge (%s)", "%s: resuming charge (%s)",
+                           T("heures creuses", "off-peak hours") if self.state["hc_only"] else T("mode désactivé", "mode off"), msg)
             return
         # chargeur arrêté à la main puis voiture débranchée : on le réarme pour la prochaine charge
         if sw is False and st == FREE and now - self.rearm_try >= RETRY:
             self.rearm_try = now
             ok, msg = self.c.start(check=False)
-            self.event("voiture débranchée : chargeur réarmé (%s)", msg)
+            self.event("voiture débranchée : chargeur réarmé (%s)", "car unplugged: charger re-armed (%s)", msg)
 
     # --- ordres de la page web ---
     def command(self, op, value=None):
@@ -442,9 +481,9 @@ class Pilote:
                     if self.c.dps.get(DP_SWITCH) is not False:
                         self.c.stop(check=False)
                     self._set(paused=True, manual_stop=False)
-                    msg = "programmée : la charge démarrera aux heures creuses (" + \
-                          self.tarif.label(self.tarif.next_change()) + ")"
-                    self.event("démarrer : %s", msg)
+                    msg = T("programmée : la charge démarrera aux heures creuses ({})",
+                            "scheduled: charging will start at off-peak hours ({})").format(self.tarif.label(self.tarif.next_change()))
+                    self.event("démarrer : %s", "start: %s", msg)
                     return True, msg
                 ok, msg = self.c.start()
                 self._set(manual_stop=False)
@@ -458,20 +497,22 @@ class Pilote:
                 ok, msg = self.c.set_amps(value)
             elif op == "hc_only":
                 if not isinstance(value, bool):
-                    return False, "valeur attendue : true ou false"
+                    return False, T("valeur attendue : true ou false", "expected value: true or false")
                 on = value
                 self._set(hc_only=on)
-                ok, msg = True, "mode heures creuses uniquement " + ("activé" if on else "désactivé")
+                ok, msg = True, (T("mode heures creuses uniquement activé", "off-peak only mode on") if on
+                                 else T("mode heures creuses uniquement désactivé", "off-peak only mode off"))
                 if not on and self.state["paused"]:  # charge suspendue pour les HP : elle reprend tout de suite
                     ok2, m2 = self.c.start()
                     if ok2:
                         self._set(paused=False)
-                    msg += " ; charge relancée" if ok2 else f" ; relance pas encore confirmée, nouvel essai automatique ({m2})"
+                    msg += T(" ; charge relancée", "; charging restarted") if ok2 else \
+                        T(" ; relance pas encore confirmée, nouvel essai automatique ({})", "; restart not confirmed yet, will retry ({})").format(m2)
                 elif on:
                     self.was_guard = False  # application immédiate si on est en HP
             else:
-                return False, "ordre inconnu"
-            self.event("%s %s : %s", op, "" if value is None else value, msg)
+                return False, T("ordre inconnu", "unknown command")
+            self.event("%s %s : %s", "%s %s: %s", op, "" if value is None else value, msg)
             return ok, msg
 
     def status(self):
@@ -484,13 +525,13 @@ class Pilote:
         return {
             "online": self.online, "last_online": self.last_online, "ip": self.c.ip,
             "state": d.get(DP_STATE) if self.online else None,
-            "state_label": STATES.get(d.get(DP_STATE), d.get(DP_STATE)) if self.online else "hors ligne",
+            "state_label": state_label(d.get(DP_STATE)) if self.online else T("hors ligne", "offline"),
             "switch": d.get(DP_SWITCH), "mode": d.get(DP_MODE), "amps": d.get(DP_CUR_SET),
             "power_w": power if self.online else None, "voltage": v, "current_a": a, "fresh": fresh,
             "temp": d.get(DP_TEMP), "firmware": d.get(DP_FW),
             "tariff": "HC" if tarif.is_hc() else "HP", "next_change": nxt, "next_change_label": tarif.label(nxt),
             "hc_only": self.state["hc_only"], "paused": self.state["paused"], "manual_stop": self.state["manual_stop"],
-            "events": [[t, m] for t, m in list(self.events)],
+            "events": [[t, m] for t, m in list(self.events)], "lang": LANG,
         }
 
     def set_charger(self, ip, dev_id, key, version):
@@ -530,6 +571,7 @@ class Settings:
         except (OSError, ValueError):
             pass
         self._auth_ok = None  # dernier en-tête Authorization accepté (évite de recalculer le hachage à chaque requête)
+        self.lang_default = default_lang()  # langue quand ni le fichier ni la page n'en choisissent une
 
     def cfg(self):
         return {**self.file_cfg, **self.over}
@@ -585,35 +627,31 @@ class Settings:
         return {
             "ip": c.get("ip"), "id": c.get("id"), "version": float(c.get("version") or 3.5),
             "key_set": bool(c.get("key")), "password_set": self.password_set(),
-            "heures_creuses": {"plages": hc.get("plages", []), "saisons": hc.get("saisons", []),
+            "heures_creuses": {"plages": hc.get("plages", []),
                                "week_end": bool(hc.get("week_end")), "jours_feries": bool(hc.get("jours_feries")),
                                "fuseau": hc.get("fuseau", "Europe/Paris")},
-            "from_web": sorted(self.over), "changes": changes,
+            "from_web": sorted(self.over), "changes": changes, "langue": LANG,
         }
 
 
-def check_hc(hc):
-    """Valide une section heures_creuses venue de la page web. Retourne la version nettoyée."""
+def check_hc(hc, fuseau_actuel="Europe/Paris"):
+    """Valide une section heures_creuses venue de la page web. Retourne la version nettoyée.
+    Le fuseau horaire ne se règle pas dans la page : celui de la configuration est conservé s'il n'est pas fourni."""
     if not isinstance(hc, dict):
-        raise ValueError("heures creuses : format inattendu")
+        raise ValueError(T("heures creuses : format inattendu", "off-peak hours: unexpected format"))
+    if hc.get("saisons"):
+        raise ValueError(T("« saisons » n'est plus pris en charge : indiquer les créneaux dans « plages »",
+                           "\"saisons\" is no longer supported: list the time slots in \"plages\""))
     strs = lambda v: isinstance(v, list) and all(isinstance(x, str) for x in v)
     plages = hc.get("plages", [])
     if not strs(plages):
-        raise ValueError("plages : liste de « HH:MM-HH:MM » attendue")
-    saisons = []
-    for s in hc.get("saisons", []) or []:
-        mois = s.get("mois") if isinstance(s, dict) else None
-        if not (isinstance(mois, list) and mois and all(isinstance(m, int) and 1 <= m <= 12 for m in mois)):
-            raise ValueError("saison : choisir au moins un mois")
-        if not strs(s.get("plages", [])):
-            raise ValueError("saison : plages illisibles")
-        saisons.append({"mois": sorted(set(mois)), "plages": s.get("plages", [])})
-    fuseau = hc.get("fuseau") or "Europe/Paris"
+        raise ValueError(T("créneaux : liste de « HH:MM-HH:MM » attendue", "time slots: list of \"HH:MM-HH:MM\" expected"))
+    fuseau = hc.get("fuseau") or fuseau_actuel
     try:
         ZoneInfo(str(fuseau))
     except Exception:
-        raise ValueError(f"fuseau horaire inconnu : {fuseau}")
-    clean = {"plages": plages, "saisons": saisons, "week_end": hc.get("week_end") is True,
+        raise ValueError(T("fuseau horaire inconnu : ", "unknown time zone: ") + str(fuseau))
+    clean = {"plages": plages, "week_end": hc.get("week_end") is True,
              "jours_feries": hc.get("jours_feries") is True, "fuseau": str(fuseau)}
     Tarif({"heures_creuses": clean})  # lève ValueError si une plage est illisible ou s'il n'y a aucune HC
     return clean
@@ -622,31 +660,35 @@ def check_hc(hc):
 def update_settings(settings, pilote, body):
     """Applique les réglages envoyés par la page. Retourne (ok, message)."""
     if not isinstance(body, dict):
-        return False, "requête illisible"
+        return False, T("requête illisible", "unreadable request")
     new = dict(settings.over)
     cur = settings.cfg()
     try:
         if "heures_creuses" in body:
-            new["heures_creuses"] = check_hc(body["heures_creuses"])
+            new["heures_creuses"] = check_hc(body["heures_creuses"], (cur.get("heures_creuses") or {}).get("fuseau") or "Europe/Paris")
         if "ip" in body:
             try:
                 new["ip"] = str(ipaddress.ip_address(str(body["ip"]).strip()))
             except ValueError:
-                raise ValueError("adresse IP du chargeur invalide")
+                raise ValueError(T("adresse IP du chargeur invalide", "invalid charger IP address"))
         if "id" in body:
             dev_id = str(body["id"]).strip()
             if not (dev_id.isalnum() and 6 <= len(dev_id) <= 64):
-                raise ValueError("identifiant du chargeur invalide (lettres et chiffres)")
+                raise ValueError(T("identifiant du chargeur invalide (lettres et chiffres)", "invalid device ID (letters and digits)"))
             new["id"] = dev_id
         if body.get("key"):  # vide = clé inchangée
             key = str(body["key"])
             if not (1 <= len(key) <= 64) or any(ch.isspace() for ch in key):
-                raise ValueError("clé locale invalide")
+                raise ValueError(T("clé locale invalide", "invalid local key"))
             new["key"] = key
         if "version" in body:
             if body["version"] not in VERSIONS:
-                raise ValueError("version du protocole : 3.1 à 3.5")
+                raise ValueError(T("version du protocole : 3.1 à 3.5", "protocol version: 3.1 to 3.5"))
             new["version"] = float(body["version"])
+        if "langue" in body:
+            if not norm_lang(body["langue"]):
+                raise ValueError(T("langue : fr ou en", "language: fr or en"))
+            new["langue"] = norm_lang(body["langue"])
         if "mot_de_passe" in body:
             pw = body["mot_de_passe"]
             if pw in (None, ""):
@@ -654,35 +696,36 @@ def update_settings(settings, pilote, body):
             elif isinstance(pw, str) and 4 <= len(pw) <= 128:
                 new["mot_de_passe"] = hash_password(pw)
             else:
-                raise ValueError("mot de passe : 4 caractères au moins")
+                raise ValueError(T("mot de passe : 4 caractères au moins", "password: at least 4 characters"))
     except ValueError as e:
         return False, str(e)
     merged = {**settings.file_cfg, **new}
     if not merged.get("ip") or not merged.get("id") or not merged.get("key"):
-        return False, "IP, identifiant et clé du chargeur sont nécessaires"
+        return False, T("IP, identifiant et clé du chargeur sont nécessaires", "charger IP, device ID and key are required")
     settings.over = new
     settings.save()
     apply_settings(settings, pilote, cur)
-    return True, "réglages enregistrés"
+    return True, T("réglages enregistrés", "settings saved")
 
 
 def apply_settings(settings, pilote, before):
     c = settings.cfg()
+    set_lang(c.get("langue") or settings.lang_default)
     pilote.tarif = Tarif(c)
     pilote.was_guard = False  # passage HP/HC éventuel : règles réappliquées tout de suite
     if any(c.get(k) != before.get(k) for k in ("ip", "id", "key", "version")):
         pilote.set_charger(c["ip"], c["id"], c["key"], c.get("version") or 3.5)
-        pilote.event("accès au chargeur modifié (%s)", c["ip"])
+        pilote.event("accès au chargeur modifié (%s)", "charger access changed (%s)", c["ip"])
     if (c.get("heures_creuses") or {}) != (before.get("heures_creuses") or {}):
-        pilote.event("heures creuses modifiées")
+        pilote.event("heures creuses modifiées", "off-peak hours changed")
 
 
 # ---------------------------------------------------------------------------------------------
 # Page web et API
 # ---------------------------------------------------------------------------------------------
 PAGE = r"""<!DOCTYPE html>
-<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Chargeur</title>
+<html lang="__LANG__"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Voldt</title>
 <style>
 :root{color-scheme:light dark;--bg:#f4f5f7;--card:#fff;--fg:#1d2330;--mut:#6b7280;--line:#e3e6ea;--hc:#0f8a5f;--hp:#c2410c;--acc:#2563eb}
 @media(prefers-color-scheme:dark){:root{--bg:#111418;--card:#1b2027;--fg:#e8eaed;--mut:#9aa3ae;--line:#2c333c}}
@@ -700,112 +743,134 @@ label{display:flex;align-items:center;gap:10px;font-weight:600;margin:6px 0}inpu
 input:not([type=checkbox]),select{font:inherit;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg);min-width:0}
 .fld{display:flex;flex-direction:column;gap:4px;margin:8px 0}.fld input,.fld select{width:100%}
 input[type=time]{width:7.2em}.plage{margin:6px 0}
-.season{border:1px solid var(--line);border-radius:10px;padding:8px 10px;margin:8px 0}
-.months{display:grid;grid-template-columns:repeat(6,1fr);gap:4px;margin:4px 0 6px}
-.months button{min-width:0;padding:6px 0;font-size:13px}
 summary{font-weight:650;cursor:pointer}details[open] summary{margin-bottom:6px}
-#msg,#cfgmsg{min-height:1.4em}ul{padding-left:18px;margin:6px 0}li{font-size:13px;color:var(--mut)}
+#st::first-letter{text-transform:uppercase}#msg,#cfgmsg{min-height:1.4em}ul{padding-left:18px;margin:6px 0}li{font-size:13px;color:var(--mut)}
 </style></head><body><main>
-<h1>Chargeur <span id="tar" class="pill"></span></h1>
+<h1><span data-t="title"></span> <span id="tar" class="pill"></span></h1>
 <div class="card"><div id="st" class="big">…</div><div id="meas" class="mut"></div></div>
-<div class="card row"><button id="go" class="ctl">Démarrer</button><button id="halt" class="ctl">Arrêter</button></div>
-<div class="card"><div class="mut">Courant de charge</div><div class="row" id="amps"></div></div>
-<div class="card"><label><input type="checkbox" id="hc" class="ctl"> Charger uniquement en heures creuses</label>
+<div class="card row"><button id="go" class="ctl" data-t="start"></button><button id="halt" class="ctl" data-t="stop"></button></div>
+<div class="card"><div class="mut" data-t="current"></div><div class="row" id="amps"></div></div>
+<div class="card"><label><input type="checkbox" id="hc" class="ctl"> <span data-t="hc_only"></span></label>
 <div id="plan" class="mut"></div></div>
 <div id="msg" class="mut"></div>
 
-<details class="card" id="cfg"><summary>Réglages</summary>
-<h3>Heures creuses</h3>
-<div class="mut">Plages (toute l'année, ou mois sans saison particulière)</div>
-<div id="pl-main"></div><button class="sm" id="add-main">+ plage</button>
-<label><input type="checkbox" id="we"> Week-ends en heures creuses</label>
-<label><input type="checkbox" id="jf"> Jours fériés en heures creuses</label>
-<div class="mut" style="margin-top:10px">Saisons : plages propres à certains mois</div>
-<div id="seasons"></div><button class="sm" id="add-season">+ saison</button>
-<div class="fld"><span class="mut">Fuseau horaire</span><input id="tz" autocapitalize="off"></div>
-<div class="mut">Prochains changements (selon les réglages enregistrés) :</div><ul id="changes"></ul>
-<h3>Chargeur</h3>
-<div class="fld"><span class="mut">Adresse IP</span><div class="row"><input id="ip" inputmode="decimal" style="flex:1">
-<button class="sm" id="scan">Chercher</button></div></div>
-<div class="fld"><span class="mut">Identifiant (device id)</span><input id="devid" autocapitalize="off" autocomplete="off"></div>
-<div class="fld"><span class="mut">Clé locale</span><input id="key" type="password" autocomplete="new-password" placeholder="inchangée"></div>
-<div class="fld"><span class="mut">Version du protocole</span><select id="ver"><option>3.5</option><option>3.4</option><option>3.3</option><option>3.2</option><option>3.1</option></select></div>
-<h3>Mot de passe de cette page</h3>
+<details class="card" id="cfg"><summary data-t="settings"></summary>
+<h3 data-t="hc_title"></h3>
+<div class="mut" data-t="ranges_all"></div>
+<div id="pl-main"></div><button class="sm" id="add-main" data-t="add_range"></button>
+<label><input type="checkbox" id="we"> <span data-t="weekend"></span></label>
+<label><input type="checkbox" id="jf"> <span data-t="holidays"></span></label>
+<div class="mut" data-t="next_changes"></div><ul id="changes"></ul>
+<h3 data-t="charger"></h3>
+<div class="fld"><span class="mut" data-t="ip"></span><div class="row"><input id="ip" inputmode="decimal" style="flex:1">
+<button class="sm" id="scan" data-t="search"></button></div></div>
+<div class="fld"><span class="mut" data-t="devid"></span><input id="devid" autocapitalize="off" autocomplete="off"></div>
+<div class="fld"><span class="mut" data-t="key"></span><input id="key" type="password" autocomplete="new-password"></div>
+<div class="fld"><span class="mut" data-t="version"></span><select id="ver"><option>3.5</option><option>3.4</option><option>3.3</option><option>3.2</option><option>3.1</option></select></div>
+<h3 data-t="pw_title"></h3>
 <div id="pwstate" class="mut"></div>
-<div class="fld"><input id="pw" type="password" autocomplete="new-password" placeholder="nouveau mot de passe (inchangé si vide)"></div>
-<label><input type="checkbox" id="pwdel"> Supprimer le mot de passe</label>
-<div class="row" style="margin-top:14px"><button id="save">Enregistrer</button></div>
+<div class="fld"><input id="pw" type="password" autocomplete="new-password" data-tp="pw_ph"></div>
+<label><input type="checkbox" id="pwdel"> <span data-t="pw_del"></span></label>
+<h3>Langue / Language</h3>
+<div class="fld"><select id="lang"><option value="fr">Français</option><option value="en">English</option></select></div>
+<div class="row" style="margin-top:14px"><button id="save" data-t="save"></button></div>
 <div id="cfgmsg" class="mut"></div>
-<div class="row"><button class="sm" id="reset">Revenir au fichier de configuration</button></div>
+<div class="row"><button class="sm" id="reset" data-t="reset"></button></div>
 </details>
 
-<div class="card"><div class="mut">Journal</div><ul id="ev"></ul></div>
+<div class="card"><div class="mut" data-t="log"></div><ul id="ev"></ul></div>
 </main><script>
-const $=id=>document.getElementById(id), hm=t=>new Date(t*1000).toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'});
+const L='__LANG__'==='en'?'en':'fr';
+const TXT={fr:{title:'Chargeur',hc:'Heures creuses',hp:'Heures pleines',start:'Démarrer',stop:'Arrêter',current:'Courant de charge',
+ hc_only:'Charger uniquement en heures creuses',log:'Journal',settings:'Réglages',hc_title:'Heures creuses',
+ ranges_all:'Créneaux d’heures creuses (tous les jours)',add_range:'+ créneau',weekend:'Week-ends entiers en heures creuses',
+ holidays:'Jours fériés entiers en heures creuses',
+ next_changes:'Prochains changements (selon les réglages enregistrés) :',charger:'Chargeur',ip:'Adresse IP',search:'Chercher',
+ devid:'Identifiant (device id)',key:'Clé locale',version:'Version du protocole',pw_title:'Mot de passe de cette page',
+ pw_ph:'nouveau mot de passe (inchangé si vide)',pw_del:'Supprimer le mot de passe',save:'Enregistrer',reset:'Revenir au fichier de configuration',
+ sending:'Envoi…',offline:'Hors ligne',stopped:' · arrêté',waiting:'(mesure en attente)',last_seen:'vu pour la dernière fois à ',
+ never:'jamais vu depuis le démarrage du service',paused:'Charge en attente : reprise automatique aux heures creuses. ',
+ manual:'Arrêtée à la main : pas de reprise automatique avant de débrancher la voiture. ',hp_from:'Heures pleines à partir de ',
+ hc_from:'Heures creuses à partir de ',unreachable:'Service injoignable',remove:'retirer',
+ to_hc:'heures creuses',to_hp:'heures pleines',key_same:'inchangée',key_missing:'à renseigner',pw_set:'Un mot de passe protège cette page.',
+ pw_none:'Aucun mot de passe : toute personne sur le réseau local peut piloter le chargeur.',saving:'Enregistrement…',
+ confirm_reset:'Effacer les réglages faits ici et revenir au fichier de configuration ?',
+ scanning:'Recherche du chargeur sur le réseau (jusqu’à 20 s)…',found:'✓ trouvé à ',found_keep:' (cliquer sur Enregistrer pour garder cette adresse)',
+},
+en:{title:'Charger',hc:'Off-peak',hp:'Peak hours',start:'Start',stop:'Stop',current:'Charging current',
+ hc_only:'Charge during off-peak hours only',log:'Log',settings:'Settings',hc_title:'Off-peak hours',
+ ranges_all:'Off-peak time slots (every day)',add_range:'+ time slot',weekend:'Whole weekends are off-peak',
+ holidays:'Whole public holidays are off-peak (France)',
+ next_changes:'Next changes (with the saved settings):',charger:'Charger',ip:'IP address',search:'Search',
+ devid:'Device ID',key:'Local key',version:'Protocol version',pw_title:'Password for this page',
+ pw_ph:'new password (unchanged if empty)',pw_del:'Remove the password',save:'Save',reset:'Back to the configuration file',
+ sending:'Sending…',offline:'Offline',stopped:' · stopped',waiting:'(waiting for a reading)',last_seen:'last seen at ',
+ never:'not seen since the service started',paused:'Charging on hold: resumes automatically at off-peak hours. ',
+ manual:'Stopped manually: no automatic restart until the car is unplugged. ',hp_from:'Peak hours from ',
+ hc_from:'Off-peak hours from ',unreachable:'Service unreachable',remove:'remove',
+ to_hc:'off-peak',to_hp:'peak',key_same:'unchanged',key_missing:'required',pw_set:'This page is password-protected.',
+ pw_none:'No password: anyone on the local network can control the charger.',saving:'Saving…',
+ confirm_reset:'Clear the settings made here and go back to the configuration file?',
+ scanning:'Searching for the charger on the network (up to 20 s)…',found:'✓ found at ',found_keep:' (click Save to keep this address)',
+}}[L];
+const t=k=>TXT[k]??k, $=id=>document.getElementById(id);
+const hm=ts=>new Date(ts*1000).toLocaleTimeString(L==='en'?'en-GB':'fr-FR',{hour:'2-digit',minute:'2-digit'});
 const el=(tag,props={},...kids)=>{const e=Object.assign(document.createElement(tag),props);e.append(...kids);return e};
+document.querySelectorAll('[data-t]').forEach(e=>e.textContent=t(e.dataset.t));
+document.querySelectorAll('[data-tp]').forEach(e=>e.placeholder=t(e.dataset.tp));
+document.title=t('title');
 let busy=false;
 async function post(url,body){const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
- try{return await r.json()}catch(e){return {ok:false,message:'erreur '+r.status}}}
-[8,10,13,16].forEach(a=>$('amps').append(el('button',{textContent:a+' A',className:'ctl',onclick:()=>cmd('amps',a)},)));
-document.querySelectorAll('#amps button').forEach((b,i)=>b.dataset.a=[8,10,13,16][i]);
-async function cmd(op,value){busy=true;$('msg').textContent='Envoi…';const c=document.querySelectorAll('.ctl');c.forEach(e=>e.disabled=true);
+ try{return await r.json()}catch(e){return {ok:false,message:'HTTP '+r.status}}}
+[8,10,13,16].forEach(a=>{const b=el('button',{textContent:a+' A',className:'ctl',onclick:()=>cmd('amps',a)});b.dataset.a=a;$('amps').append(b)});
+async function cmd(op,value){busy=true;$('msg').textContent=t('sending');const c=document.querySelectorAll('.ctl');c.forEach(e=>e.disabled=true);
  try{const j=await post('api/command',{op,value});$('msg').textContent=(j.ok?'✓ ':'✗ ')+j.message}catch(e){$('msg').textContent='✗ '+e}
  busy=false;c.forEach(e=>e.disabled=false);refresh()}
 $('go').onclick=()=>cmd('start');$('halt').onclick=()=>cmd('stop');$('hc').onchange=e=>cmd('hc_only',e.target.checked);
 async function refresh(){if(busy)return;try{const s=await (await fetch('api/status')).json();
- const t=$('tar');t.textContent=s.tariff==='HC'?'Heures creuses':'Heures pleines';t.style.background=s.tariff==='HC'?'var(--hc)':'var(--hp)';
- $('st').textContent=s.online?(s.state_label+(s.switch===false?' · arrêté':'')):'Hors ligne';
+ if(s.lang&&s.lang!==L){location.reload();return}
+ const p=$('tar');p.textContent=s.tariff==='HC'?t('hc'):t('hp');p.style.background=s.tariff==='HC'?'var(--hc)':'var(--hp)';
+ $('st').textContent=s.online?(s.state_label+(s.switch===false?t('stopped'):'')):t('offline');
  $('meas').textContent=s.online?[s.power_w!=null?Math.round(s.power_w)+' W':'',s.voltage?s.voltage.toFixed(0)+' V':'',
-  s.current_a!=null?s.current_a.toFixed(1)+' A':'',s.temp!=null?s.temp+' °C':'',s.fresh?'':'(mesure en attente)'].filter(Boolean).join(' · ')
-  :(s.last_online?'vu pour la dernière fois à '+hm(s.last_online):'jamais vu depuis le démarrage du service');
+  s.current_a!=null?s.current_a.toLocaleString(L==='en'?'en-GB':'fr-FR',{minimumFractionDigits:1,maximumFractionDigits:1})+' A':'',s.temp!=null?s.temp+' °C':'',s.fresh?'':t('waiting')].filter(Boolean).join(' · ')
+  :(s.last_online?t('last_seen')+hm(s.last_online):t('never'));
  document.querySelectorAll('#amps button').forEach(b=>b.classList.toggle('on',+b.dataset.a===s.amps));
  $('hc').checked=s.hc_only;
- $('plan').textContent=(s.hc_only&&s.paused?'Charge en attente : reprise automatique aux heures creuses. ':'')+
-  (s.manual_stop?'Arrêtée à la main : pas de reprise automatique avant de débrancher la voiture. ':'')+
-  (s.tariff==='HC'?'Heures pleines à partir de ':'Heures creuses à partir de ')+s.next_change_label;
+ $('plan').textContent=(s.hc_only&&s.paused?t('paused'):'')+(s.manual_stop?t('manual'):'')+
+  (s.tariff==='HC'?t('hp_from'):t('hc_from'))+s.next_change_label;
  $('ev').replaceChildren(...s.events.slice(0,12).map(([ts,m])=>el('li',{textContent:hm(ts)+' '+m})));
-}catch(e){$('st').textContent='Service injoignable'}}
+}catch(e){$('st').textContent=t('unreachable')}}
 
-// ---- réglages ----
-const MOIS=['jan','fév','mar','avr','mai','juin','juil','aoû','sep','oct','nov','déc'];
+// ---- réglages / settings ----
 function plageRow(p){const [a,b]=(p||'22:00-06:00').split('-');
  const r=el('div',{className:'row plage'},el('input',{type:'time',value:a,step:60}),el('span',{textContent:'→'}),
-  el('input',{type:'time',value:b,step:60}),el('button',{className:'x',textContent:'✕',title:'retirer',onclick:()=>r.remove()}));return r}
+  el('input',{type:'time',value:b,step:60}),el('button',{className:'x',textContent:'✕',title:t('remove'),onclick:()=>r.remove()}));return r}
 function readPlages(box){return [...box.querySelectorAll('.plage')].map(r=>{const i=r.querySelectorAll('input');return i[0].value+'-'+i[1].value})}
-function seasonBox(s){s=s||{mois:[],plages:[]};const box=el('div',{className:'plages'});
- (s.plages.length?s.plages:['']).forEach(p=>box.append(plageRow(p||undefined)));
- const months=el('div',{className:'months'},...MOIS.map((m,i)=>{const b=el('button',{textContent:m,className:s.mois.includes(i+1)?'on':''});
-  b.dataset.m=i+1;b.onclick=()=>b.classList.toggle('on');return b}));
- const d=el('div',{className:'season'},el('div',{className:'row'},el('span',{className:'mut',textContent:'Mois de la saison',style:'flex:1'}),
-  el('button',{className:'x',textContent:'✕ saison',onclick:()=>d.remove()})),months,box,
-  el('button',{className:'sm',textContent:'+ plage',onclick:()=>box.append(plageRow())}));return d}
 function fill(c){const h=c.heures_creuses;$('pl-main').replaceChildren(...h.plages.map(plageRow));
- $('we').checked=h.week_end;$('jf').checked=h.jours_feries;$('tz').value=h.fuseau;
- $('seasons').replaceChildren(...h.saisons.map(seasonBox));
- $('changes').replaceChildren(...c.changes.map(([t,l,k])=>el('li',{textContent:l+' → '+(k==='HC'?'heures creuses':'heures pleines')})));
- $('ip').value=c.ip||'';$('devid').value=c.id||'';$('key').value='';$('key').placeholder=c.key_set?'inchangée':'à renseigner';
- $('ver').value=String(c.version.toFixed(1));$('pw').value='';$('pwdel').checked=false;
- $('pwstate').textContent=c.password_set?'Un mot de passe protège cette page.':'Aucun mot de passe : toute personne sur le réseau local peut piloter le chargeur.';
+ $('we').checked=h.week_end;$('jf').checked=h.jours_feries;
+ $('changes').replaceChildren(...c.changes.map(([ts,l,k])=>el('li',{textContent:l+' → '+(k==='HC'?t('to_hc'):t('to_hp'))})));
+ $('ip').value=c.ip||'';$('devid').value=c.id||'';$('key').value='';$('key').placeholder=c.key_set?t('key_same'):t('key_missing');
+ $('ver').value=String(c.version.toFixed(1));$('pw').value='';$('pwdel').checked=false;$('lang').value=c.langue;
+ $('pwstate').textContent=c.password_set?t('pw_set'):t('pw_none');
  $('reset').parentNode.style.display=c.from_web.length?'':'none'}
 async function loadCfg(){try{fill(await (await fetch('api/settings')).json())}catch(e){$('cfgmsg').textContent='✗ '+e}}
 $('cfg').addEventListener('toggle',()=>{if($('cfg').open){$('cfgmsg').textContent='';loadCfg()}});
 $('add-main').onclick=()=>$('pl-main').append(plageRow());
-$('add-season').onclick=()=>$('seasons').append(seasonBox());
-$('save').onclick=async()=>{const body={heures_creuses:{plages:readPlages($('pl-main')),week_end:$('we').checked,jours_feries:$('jf').checked,
-  fuseau:$('tz').value.trim(),saisons:[...$('seasons').querySelectorAll('.season')].map(d=>({
-   mois:[...d.querySelectorAll('.months .on')].map(b=>+b.dataset.m),plages:readPlages(d)}))},
-  ip:$('ip').value.trim(),id:$('devid').value.trim(),version:+$('ver').value};
+$('save').onclick=async()=>{const body={heures_creuses:{plages:readPlages($('pl-main')),week_end:$('we').checked,jours_feries:$('jf').checked},
+  ip:$('ip').value.trim(),id:$('devid').value.trim(),version:+$('ver').value,langue:$('lang').value};
  if($('key').value)body.key=$('key').value;
  if($('pwdel').checked)body.mot_de_passe='';else if($('pw').value)body.mot_de_passe=$('pw').value;
- $('cfgmsg').textContent='Enregistrement…';const j=await post('api/settings',body);
+ $('cfgmsg').textContent=t('saving');const j=await post('api/settings',body);
+ if(j.ok&&j.settings.langue!==L){location.hash='reglages';location.reload();return}
  $('cfgmsg').textContent=(j.ok?'✓ ':'✗ ')+j.message;if(j.ok){fill(j.settings);refresh()}};
-$('reset').onclick=async()=>{if(!confirm('Effacer les réglages faits ici et revenir au fichier de configuration ?'))return;
- const j=await post('api/settings/reset');$('cfgmsg').textContent=(j.ok?'✓ ':'✗ ')+j.message;if(j.ok){fill(j.settings);refresh()}};
-$('scan').onclick=async()=>{$('scan').disabled=true;$('cfgmsg').textContent='Recherche du chargeur sur le réseau (jusqu’à 20 s)…';
+$('reset').onclick=async()=>{if(!confirm(t('confirm_reset')))return;
+ const j=await post('api/settings/reset');if(j.ok&&j.settings.langue!==L){location.reload();return}
+ $('cfgmsg').textContent=(j.ok?'✓ ':'✗ ')+j.message;if(j.ok){fill(j.settings);refresh()}};
+$('scan').onclick=async()=>{$('scan').disabled=true;$('cfgmsg').textContent=t('scanning');
  const j=await post('api/scan',{id:$('devid').value.trim()});$('scan').disabled=false;
  if(j.ok){$('ip').value=j.ip;if(j.id&&!$('devid').value)$('devid').value=j.id;if(j.version)$('ver').value=String(Number(j.version).toFixed(1))}
- $('cfgmsg').textContent=(j.ok?'✓ trouvé à '+j.ip+' (cliquer sur Enregistrer pour garder cette adresse)':'✗ '+j.message)};
-if(location.hash==='#reglages')$('cfg').open=true;
+ $('cfgmsg').textContent=(j.ok?t('found')+j.ip+t('found_keep'):'✗ '+j.message)};
+if(location.hash==='#reglages'||location.hash==='#settings')$('cfg').open=true;
 refresh();setInterval(refresh,3000);
 </script></body></html>"""
 
@@ -841,25 +906,25 @@ def make_handler(pilote, settings):
                 return
             path = self.path.split("?")[0]
             if path in ("/", "/index.html"):
-                self._send(200, PAGE.encode(), "text/html; charset=utf-8")
+                self._send(200, PAGE.replace("__LANG__", LANG).encode(), "text/html; charset=utf-8")
             elif path == "/api/status":
                 pilote.viewed = time.time()
                 self._send(200, pilote.status())
             elif path == "/api/settings":
                 self._send(200, settings.public(pilote.tarif))
             else:
-                self._send(404, {"error": "introuvable"})
+                self._send(404, {"error": T("introuvable", "not found")})
 
         def _read_json(self):
             """Corps JSON d'un POST, ou None après avoir répondu par une erreur.
             Contre les requêtes envoyées par une autre page du navigateur (CSRF) : JSON exigé (un formulaire ne peut
             pas l'envoyer sans autorisation CORS, jamais accordée ici) et, si l'en-tête est présent, origine = ce serveur."""
             if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
-                self._send(415, {"ok": False, "message": "Content-Type: application/json attendu"})
+                self._send(415, {"ok": False, "message": T("Content-Type: application/json attendu", "Content-Type: application/json expected")})
                 return None
             origin = self.headers.get("Origin")
             if origin and origin.split("://", 1)[-1] != self.headers.get("Host"):
-                self._send(403, {"ok": False, "message": "origine refusée"})
+                self._send(403, {"ok": False, "message": T("origine refusée", "origin refused")})
                 return None
             try:
                 n = int(self.headers.get("Content-Length") or 0)
@@ -870,7 +935,7 @@ def make_handler(pilote, settings):
                     raise ValueError
                 return body
             except Exception:
-                self._send(400, {"ok": False, "message": "requête illisible"})
+                self._send(400, {"ok": False, "message": T("requête illisible", "unreadable request")})
                 return None
 
         def do_POST(self):
@@ -878,14 +943,14 @@ def make_handler(pilote, settings):
                 return
             path = self.path.split("?")[0]
             if path not in ("/api/command", "/api/settings", "/api/settings/reset", "/api/scan"):
-                return self._send(404, {"ok": False, "message": "introuvable"})
+                return self._send(404, {"ok": False, "message": T("introuvable", "not found")})
             body = self._read_json()
             if body is None:
                 return
             if path == "/api/command":
                 op, value = body.get("op"), body.get("value")
                 if op == "amps" and (not isinstance(value, int) or isinstance(value, bool)):
-                    return self._send(400, {"ok": False, "message": "courant : nombre entier attendu"})
+                    return self._send(400, {"ok": False, "message": T("courant : nombre entier attendu", "current: integer expected")})
                 ok, msg = pilote.command(op, value)
                 return self._send(200, {"ok": ok, "message": msg})
             if path == "/api/scan":
@@ -896,7 +961,8 @@ def make_handler(pilote, settings):
                     found = {}
                     log.debug("recherche : %s", e)
                 if not found or not found.get("ip"):
-                    return self._send(200, {"ok": False, "message": "aucun chargeur trouvé (branché au mur ? même réseau ?)"})
+                    return self._send(200, {"ok": False, "message": T("aucun chargeur trouvé (branché au mur ? même réseau ?)",
+                                                                      "no charger found (plugged into the wall? same network?)")})
                 return self._send(200, {"ok": True, "ip": found["ip"], "id": found.get("id"), "version": found.get("version")})
             with pilote.lock:
                 before = settings.cfg()
@@ -905,9 +971,9 @@ def make_handler(pilote, settings):
                     settings.save()
                     try:
                         apply_settings(settings, pilote, before)
-                        ok, msg = True, "réglages du fichier de configuration rétablis"
+                        ok, msg = True, T("réglages du fichier de configuration rétablis", "configuration file settings restored")
                     except ValueError as e:
-                        ok, msg = False, f"fichier de configuration invalide : {e}"
+                        ok, msg = False, T("fichier de configuration invalide : ", "invalid configuration file: ") + str(e)
                 else:
                     ok, msg = update_settings(settings, pilote, body)
             self._send(200, {"ok": ok, "message": msg, "settings": settings.public(pilote.tarif)})
@@ -921,13 +987,16 @@ def serve(cfg, args):
         os.path.dirname(os.path.abspath(args.config or __file__))
     state_path = args.etat or os.path.join(state_dir, "etat.json")
     settings = Settings(cfg, os.path.join(state_dir, "reglages.json"))
+    settings.lang_default = args.lang or default_lang()
+    cfg = settings.cfg()
+    set_lang(args.lang or cfg.get("langue") or settings.lang_default)
     try:
-        cfg = settings.cfg()
         tarif = Tarif(cfg)
     except ValueError as e:
-        sys.exit(f"Configuration invalide : {e}")
+        sys.exit(T("Configuration invalide : ", "Invalid configuration: ") + str(e))
     if settings.over:
-        log.info("réglages faits depuis la page web : %s (fichier %s)", ", ".join(sorted(settings.over)), settings.path)
+        log.info(T("réglages faits depuis la page web : %s (fichier %s)", "settings made from the web page: %s (file %s)"),
+                 ", ".join(sorted(settings.over)), settings.path)
     charger = Charger(cfg["id"], cfg["ip"], cfg["key"], cfg["version"])
     pilote = Pilote(charger, tarif, state_path, cfg.get("hc_uniquement", True))
     ecoute = str(cfg.get("ecoute") or "0.0.0.0:8080")
@@ -936,7 +1005,8 @@ def serve(cfg, args):
     try:
         port = int(port)
     except ValueError:
-        sys.exit(f"« ecoute » illisible : {ecoute!r} (exemples : « 0.0.0.0:8080 », « [::]:8080 »)")
+        sys.exit(T("« ecoute » illisible : {!r} (exemples : « 0.0.0.0:8080 », « [::]:8080 »)",
+                   "unreadable \"ecoute\": {!r} (examples: \"0.0.0.0:8080\", \"[::]:8080\")").format(ecoute))
 
     class Server(ThreadingHTTPServer):
         address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
@@ -944,10 +1014,11 @@ def serve(cfg, args):
 
     httpd = Server((host, port), make_handler(pilote, settings))
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    log.info("chargeur %s à %s ; page web sur http://%s:%s/ ; maintenant %s, prochain changement %s ; "
-             "mode heures creuses uniquement %s", cfg["id"], charger.ip, f"[{host}]" if ":" in host else host, port,
-             "HC" if tarif.is_hc() else "HP", tarif.label(tarif.next_change()),
-             "actif" if pilote.state["hc_only"] else "inactif")
+    log.info(T("chargeur %s à %s ; page web sur http://%s:%s/ ; maintenant %s, prochain changement %s ; "
+               "mode heures creuses uniquement %s", "charger %s at %s; web page at http://%s:%s/; now %s, next change %s; "
+               "off-peak only mode %s"), cfg["id"], charger.ip, f"[{host}]" if ":" in host else host, port,
+             T("HC", "off-peak") if tarif.is_hc() else T("HP", "peak"), tarif.label(tarif.next_change()),
+             T("actif", "on") if pilote.state["hc_only"] else T("inactif", "off"))
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
@@ -955,7 +1026,7 @@ def serve(cfg, args):
         stop.wait(pilote.step())
     httpd.shutdown()
     charger.close()
-    log.info("arrêt")
+    log.info(T("arrêt", "stopped"))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -969,83 +1040,150 @@ def load_config(args):
         with open(path) as f:
             cfg = json.load(f)
     elif args.config:
-        sys.exit(f"Fichier de configuration introuvable : {args.config}")
+        sys.exit(T("Fichier de configuration introuvable : ", "Configuration file not found: ") + args.config)
     for k in ("ip", "id", "key", "version"):
         cfg[k] = getattr(args, k) or os.environ.get(f"VOLDT_{k.upper()}") or cfg.get(k)
     cfg["version"] = float(cfg["version"] or 3.5)
     return cfg
 
 
+def early_lang(argv):
+    """Langue choisie avant même l'analyse des arguments (pour l'aide) : --lang, puis « langue » du fichier de
+    configuration, puis VOLDT_LANG / langue du système."""
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--lang")
+    pre.add_argument("--config")
+    known, _ = pre.parse_known_args(argv)
+    if norm_lang(known.lang):
+        return norm_lang(known.lang)
+    path = known.config or os.path.join(os.path.dirname(os.path.abspath(__file__)), "voldt.json")
+    try:
+        with open(path) as f:
+            lang = norm_lang(json.load(f).get("langue"))
+        if lang:
+            return lang
+    except (OSError, ValueError, AttributeError):
+        pass
+    return default_lang()
+
+
 def describe(c):
     d = c.dps
     v, a = decode_phase(d[DP_PHASE_A]) if d.get(DP_PHASE_A) else (None, None)
-    st = d.get(DP_STATE)
-    lines = [
-        f"État        : {STATES.get(st, st)}",
-        f"Marche      : {'oui' if d.get(DP_SWITCH) else 'non' if d.get(DP_SWITCH) is False else '?'}",
-        f"Mode        : {d.get(DP_MODE)}",
-        f"Courant max : {d.get(DP_CUR_SET)} A",
-        f"Puissance   : {d.get(DP_POWER)} W" + ("" if c.meas_ts else " (mesure figée, chargeur endormi)"),
+    sw = d.get(DP_SWITCH)
+    rows = [
+        (T("État", "State"), state_label(d.get(DP_STATE))),
+        (T("Marche", "Switch"), T("oui", "on") if sw else T("non", "off") if sw is False else "?"),
+        (T("Mode", "Mode"), d.get(DP_MODE)),
+        (T("Courant max", "Max current"), f"{d.get(DP_CUR_SET)} A"),
+        (T("Puissance", "Power"), f"{d.get(DP_POWER)} W" + ("" if c.meas_ts else T(" (mesure figée, chargeur endormi)",
+                                                                                     " (stale value, charger asleep)"))),
     ]
     if v is not None:
-        lines.append(f"Phase       : {v:.1f} V, {a:.2f} A")
-    lines += [f"Température : {d.get(DP_TEMP)} °C", f"Firmware    : {d.get(DP_FW)}"]
-    return "\n".join(lines)
+        rows.append((T("Phase", "Phase"), f"{v:.1f} V, {a:.2f} A"))
+    rows += [(T("Température", "Temperature"), f"{d.get(DP_TEMP)} °C"), ("Firmware", d.get(DP_FW))]
+    return "\n".join(f"{k:12}: {val}" for k, val in rows)
+
+
+EPILOG_FR = """Commandes :
+  serve             service : charge uniquement en heures creuses + page web de pilotage
+  scan              trouve l'identifiant et la version du chargeur sur le réseau local
+  status            état du chargeur (--json pour les points de données bruts)
+  watch             mesures en direct (tension, courant, puissance, énergie) ; Ctrl+C pour quitter
+  start | stop      démarre / arrête la charge
+  amps N            règle le courant de charge (8, 10, 13 ou 16 A)
+  tarif             affiche HP/HC maintenant et les prochains changements (vérifier sa configuration)
+
+Paramètres : fichier voldt.json (voir voldt.example.json), remplaçables par --ip/--id/--key/--version
+ou par les variables d'environnement VOLDT_IP / VOLDT_ID / VOLDT_KEY / VOLDT_VERSION.
+Langue : --lang fr|en, « langue » dans voldt.json, ou VOLDT_LANG.
+
+Le chargeur n'accepte en général qu'une connexion locale à la fois : quand le service tourne,
+piloter par sa page web (ou son API) plutôt qu'avec start / stop / amps."""
+
+EPILOG_EN = """Commands:
+  serve             service: charge during off-peak hours only + web control page
+  scan              find the charger's device ID and protocol version on the local network
+  status            charger status (--json for raw data points)
+  watch             live measurements (voltage, current, power, energy); Ctrl+C to quit
+  start | stop      start / stop charging
+  amps N            set the charging current (8, 10, 13 or 16 A)
+  tarif             show peak/off-peak now and the next changes (to check your configuration)
+
+Settings: voldt.json file (see voldt.example.json), overridable with --ip/--id/--key/--version
+or the environment variables VOLDT_IP / VOLDT_ID / VOLDT_KEY / VOLDT_VERSION.
+Language: --lang fr|en, "langue" in voldt.json, or VOLDT_LANG.
+
+The charger usually accepts only one local connection at a time: while the service is running,
+control it from its web page (or API) rather than with start / stop / amps."""
 
 
 def main():
-    p = argparse.ArgumentParser(description="Pilotage local d'un chargeur Voldt (Tuya).",
-                                formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
-    p.add_argument("--config", help="fichier de configuration (défaut : voldt.json à côté du script)")
-    p.add_argument("--ip", help="adresse IP du chargeur")
-    p.add_argument("--id", help="identifiant Tuya du chargeur (device id)")
-    p.add_argument("--key", help="clé locale (local_key)")
-    p.add_argument("--version", type=float, help="version du protocole local (3.5 par défaut)")
+    set_lang(early_lang(sys.argv[1:]))
+    p = argparse.ArgumentParser(description=T("Pilotage local d'un chargeur Voldt (Tuya).", "Local control of a Voldt charger (Tuya)."),
+                                formatter_class=argparse.RawDescriptionHelpFormatter, epilog=T(EPILOG_FR, EPILOG_EN))
+    p.add_argument("--config", help=T("fichier de configuration (défaut : voldt.json à côté du script)",
+                                      "configuration file (default: voldt.json next to the script)"))
+    p.add_argument("--ip", help=T("adresse IP du chargeur", "charger IP address"))
+    p.add_argument("--id", help=T("identifiant Tuya du chargeur (device id)", "charger Tuya device ID"))
+    p.add_argument("--key", help=T("clé locale (local_key)", "local key (local_key)"))
+    p.add_argument("--version", type=float, help=T("version du protocole local (3.5 par défaut)", "local protocol version (default 3.5)"))
+    p.add_argument("--lang", choices=("fr", "en"), help=T("langue des messages", "message language"))
     sub = p.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("serve", help="service heures creuses + page web")
-    s.add_argument("--etat", help="fichier d'état (défaut : etat.json à côté de la configuration)")
-    sub.add_parser("scan", help="trouve le chargeur sur le réseau local")
-    s = sub.add_parser("status", help="état du chargeur")
-    s.add_argument("--json", action="store_true", help="points de données bruts")
-    s = sub.add_parser("watch", help="mesures en direct")
-    s.add_argument("--every", type=float, default=3, help="secondes entre deux mesures (défaut 3)")
-    sub.add_parser("start", help="démarre la charge")
-    sub.add_parser("stop", help="arrête la charge")
-    s = sub.add_parser("amps", help="règle le courant")
+    s = sub.add_parser("serve", help=T("service heures creuses + page web", "off-peak service + web page"))
+    s.add_argument("--etat", help=T("fichier d'état (défaut : etat.json à côté de la configuration)",
+                                    "state file (default: etat.json next to the configuration)"))
+    sub.add_parser("scan", help=T("trouve le chargeur sur le réseau local", "find the charger on the local network"))
+    s = sub.add_parser("status", help=T("état du chargeur", "charger status"))
+    s.add_argument("--json", action="store_true", help=T("points de données bruts", "raw data points"))
+    s = sub.add_parser("watch", help=T("mesures en direct", "live measurements"))
+    s.add_argument("--every", type=float, default=3, help=T("secondes entre deux mesures (défaut 3)", "seconds between readings (default 3)"))
+    sub.add_parser("start", help=T("démarre la charge", "start charging"))
+    sub.add_parser("stop", help=T("arrête la charge", "stop charging"))
+    s = sub.add_parser("amps", help=T("règle le courant", "set the current"))
     s.add_argument("value", type=int, choices=AMPS)
-    sub.add_parser("tarif", help="vérifie la configuration des heures creuses")
+    sub.add_parser("tarif", help=T("vérifie la configuration des heures creuses", "check the off-peak configuration"))
     args = p.parse_args()
     cfg = load_config(args)
+    if args.cmd != "serve":
+        set_lang(args.lang or cfg.get("langue") or default_lang())
 
     if args.cmd == "tarif":
-        t = Tarif(cfg)
+        try:
+            t = Tarif(cfg)
+        except ValueError as e:
+            sys.exit(str(e))
         now = time.time()
-        print(f"Maintenant : {'heures creuses' if t.is_hc(now) else 'heures pleines'} ({t.label(now)})")
+        print(T("Maintenant : {} ({})", "Now: {} ({})").format(
+            T("heures creuses", "off-peak hours") if t.is_hc(now) else T("heures pleines", "peak hours"), t.label(now)))
         for _ in range(8):
             now = t.next_change(now)
             if not now:
                 break
-            print(f"  {t.label(now)} → {'HC' if t.is_hc(now) else 'HP'}")
+            print(f"  {t.label(now)} → " + (T("HC", "off-peak") if t.is_hc(now) else T("HP", "peak")))
         return 0
 
     if args.cmd == "scan":
-        print("Écoute des diffusions des appareils Tuya (jusqu'à ~20 s)…")
+        print(T("Écoute des diffusions des appareils Tuya (jusqu'à ~20 s)…", "Listening for Tuya device broadcasts (up to ~20 s)…"))
         found = tinytuya.find_device(dev_id=cfg.get("id"), address=cfg.get("ip"))
         if not found or not found.get("id"):
-            sys.exit("Aucun appareil trouvé (même réseau local ? diffusions UDP 6666/6667/7000 bloquées ?)")
+            sys.exit(T("Aucun appareil trouvé (même réseau local ? diffusions UDP 6666/6667/7000 bloquées ?)",
+                       "No device found (same local network? UDP broadcasts 6666/6667/7000 blocked?)"))
         print(f"ip      : {found.get('ip')}\nid      : {found.get('id')}\nversion : {found.get('version')}")
         if found.get("productKey"):
-            print(f"produit : {found['productKey']}")
+            print(T("produit : ", "product : ") + str(found["productKey"]))
         return 0
 
     if not cfg["ip"]:
-        sys.exit("Adresse IP du chargeur manquante (voldt.json, --ip ou VOLDT_IP)")
+        sys.exit(T("Adresse IP du chargeur manquante (voldt.json, --ip ou VOLDT_IP)", "Charger IP address missing (voldt.json, --ip or VOLDT_IP)"))
     if not cfg["key"]:
-        sys.exit("Clé locale manquante (voldt.json, --key ou VOLDT_KEY) : voir get_key.py")
+        sys.exit(T("Clé locale manquante (voldt.json, --key ou VOLDT_KEY) : voir get_key.py",
+                   "Local key missing (voldt.json, --key or VOLDT_KEY): see get_key.py"))
     if not cfg["id"]:
         found = tinytuya.find_device(address=cfg["ip"])
         if not found or not found.get("id"):
-            sys.exit("Identifiant du chargeur introuvable : le donner dans voldt.json (voir « scan »)")
+            sys.exit(T("Identifiant du chargeur introuvable : le donner dans voldt.json (voir « scan »)",
+                       "Charger device ID not found: set it in voldt.json (see \"scan\")"))
         cfg["id"] = found["id"]
 
     if args.cmd == "serve":
@@ -1055,16 +1193,18 @@ def main():
     try:
         if args.cmd == "status":
             if not c.poll(wake=True):
-                sys.exit("Chargeur injoignable (IP, clé ou version incorrecte, ou autre connexion locale ouverte)")
+                sys.exit(T("Chargeur injoignable (IP, clé ou version incorrecte, ou autre connexion locale ouverte)",
+                           "Charger unreachable (wrong IP, key or version, or another local connection open)"))
             print(json.dumps(c.dps, indent=2, ensure_ascii=False) if args.json else describe(c))
             return 0
         if args.cmd == "watch":
             energy, prev = 0.0, None
-            print("heure     état                         V       A       W      Wh   (Ctrl+C pour quitter)")
+            print(T("heure     état                         V       A       W      Wh   (Ctrl+C pour quitter)",
+                    "time      state                        V       A       W      Wh   (Ctrl+C to quit)"))
             while True:
                 t0 = time.time()
                 if not c.poll(wake=True):
-                    print(f"{time.strftime('%H:%M:%S')}  injoignable", flush=True)
+                    print(f"{time.strftime('%H:%M:%S')}  " + T("injoignable", "unreachable"), flush=True)
                     prev = None
                 else:
                     d = c.dps
@@ -1074,9 +1214,9 @@ def main():
                         energy += (prev[1] + w) / 2 * (t0 - prev[0]) / 3600
                     prev = (t0, w)
                     v, a = decode_phase(d[DP_PHASE_A]) if d.get(DP_PHASE_A) else (None, None)
-                    st = STATES.get(d.get(DP_STATE), d.get(DP_STATE))
+                    st = state_label(d.get(DP_STATE))
                     print(f"{time.strftime('%H:%M:%S')}  {str(st):26} {v or 0:6.1f}  {a or 0:6.2f} {w:7.0f}  {energy:6.1f}"
-                          + ("" if fresh else "  (figée)"), flush=True)
+                          + ("" if fresh else T("  (figée)", "  (stale)")), flush=True)
                 time.sleep(max(0.0, args.every - (time.time() - t0)))
         if args.cmd == "start":
             ok, msg = c.start()

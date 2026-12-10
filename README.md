@@ -1,12 +1,21 @@
 # Chargeur Voldt : pilotage local et charge en heures creuses
 
+🇬🇧 [English version](README.en.md)
+
 Pilote un chargeur portable **Voldt** (un appareil Tuya) directement sur le réseau de la maison, **sans cloud** :
 
 - **charge uniquement en heures creuses** : le service coupe la charge en heures pleines et la relance seul au retour
-  des heures creuses ; plages HC réglables pour n'importe quel contrat (plages fixes, saisons, week-ends, jours fériés) ;
+  des heures creuses ; créneaux HC réglables pour coller à son contrat (plusieurs créneaux, week-ends, jours fériés) ;
 - **page web** pour le téléphone : état, puissance, démarrer / arrêter, courant 8 / 10 / 13 / 16 A, mode HC, et
   **réglages** (heures creuses, adresse et clé du chargeur, mot de passe) sans toucher aux fichiers ;
-- **ligne de commande** : `status`, `watch` (mesures en direct), `start`, `stop`, `amps`.
+- **ligne de commande** : `status`, `watch` (mesures en direct), `start`, `stop`, `amps` ;
+- **en français ou en anglais**, au choix (voir [Langue](#langue)).
+
+<p align="center">
+  <img src="docs/screenshot-fr.png" width="300" alt="Page de pilotage : état, puissance, démarrer / arrêter, courant, mode heures creuses, journal">
+  &nbsp;
+  <img src="docs/settings-fr.png" width="300" alt="Réglages : créneaux d'heures creuses, accès au chargeur, mot de passe, langue">
+</p>
 
 Un seul fichier Python (`voldt.py`) fait tout, avec une seule dépendance (`tinytuya`). Il faut une machine Linux
 allumée en permanence sur le même réseau que le chargeur : un Raspberry Pi convient très bien.
@@ -46,42 +55,32 @@ Copier `voldt.example.json` en `voldt.json` et remplir `ip`, `id` et `key` :
 | Clé | Rôle |
 |---|---|
 | `ip`, `id`, `key`, `version` | accès au chargeur |
-| `heures_creuses` | règle HP/HC (ci-dessous) |
+| `heures_creuses` | créneaux d'heures creuses (ci-dessous) |
 | `hc_uniquement` | état du mode « charge uniquement en HC » au premier démarrage (il se change ensuite dans la page web) |
 | `ecoute` | adresse et port de la page web (`0.0.0.0:8080` : tout le réseau local) |
 | `mot_de_passe` | si rempli, la page web le demande (nom d'utilisateur indifférent). Vide = pas de mot de passe |
+| `langue` | `fr` ou `en` (facultatif, voir [Langue](#langue)) |
 
 Une fois le service installé, tout cela (sauf `ecoute`) se règle aussi depuis la page web, section **Réglages**
 (voir plus bas) : le fichier ne sert alors que de point de départ.
 
 ### Heures creuses
 
-Heures locales du `fuseau` (heure d'été comprise). Une plage `"22:00-06:00"` va de 22:00 inclus à 06:00 exclu et peut
-passer minuit. Le tarif est celui du compteur : vérifier les horaires HC sur sa facture ou son espace client.
-
-Une plage qui finit à minuit s'écrit `"22:00-00:00"`. Une plage vide ou couvrant toute la journée est refusée
-(pour des journées entières, utiliser `week_end` / `jours_feries`).
+Une liste de **créneaux** (`plages`), valables tous les jours, en heure locale (heure d'été comprise). Un créneau
+`"22:00-06:00"` va de 22:00 inclus à 06:00 exclu et peut passer minuit ; un créneau qui finit à minuit s'écrit
+`"22:00-00:00"`. Vérifier les horaires HC de son contrat sur sa facture ou son espace client.
 
 HC de nuit classiques :
 ```json
 "heures_creuses": { "plages": ["22:00-06:00"] }
 ```
-HC en deux fois :
+HC en deux fois, plus les week-ends et jours fériés entiers en heures creuses :
 ```json
-"heures_creuses": { "plages": ["02:00-07:00", "13:00-16:00"] }
+"heures_creuses": { "plages": ["02:00-07:00", "13:00-16:00"], "week_end": true, "jours_feries": true }
 ```
-Offre avec saisons, week-ends et jours fériés en HC (exemple : HC 00:00–06:00 et 12:00–14:00 de novembre à mars,
-11:00–16:00 d'avril à octobre) :
-```json
-"heures_creuses": {
-  "plages": ["00:00-06:00", "12:00-14:00"],
-  "saisons": [ { "mois": [4, 5, 6, 7, 8, 9, 10], "plages": ["11:00-16:00"] } ],
-  "week_end": true,
-  "jours_feries": true
-}
-```
-`plages` sert pour les mois qui ne sont dans aucune saison. Jours fériés : France métropolitaine, lundi de Pentecôte
-compris. Pour vérifier la règle :
+Jours fériés : France métropolitaine, lundi de Pentecôte compris. Fuseau horaire : `"fuseau": "Europe/Paris"` par
+défaut (à changer seulement hors de France métropolitaine). Si les horaires HC changent selon la saison, mettre à jour
+les créneaux depuis la page web au changement de saison. Pour vérifier la règle :
 ```sh
 python voldt.py tarif
 ```
@@ -124,11 +123,12 @@ Désinstaller : `sudo systemctl disable --now voldt`, puis supprimer `/etc/syste
 ## Réglages depuis la page web
 
 La section **Réglages** (repliée en bas de la page) permet de modifier sans redémarrer :
-- les **heures creuses** : plages, saisons (mois cochés + leurs plages), week-ends, jours fériés, fuseau horaire ;
-  la liste des prochains changements HP/HC sert à vérifier le résultat ;
+- les **heures creuses** : créneaux (*+ créneau* pour en ajouter, ✕ pour en retirer), week-ends et jours fériés
+  entiers ; la liste des prochains changements HP/HC sert à vérifier le résultat ;
 - l'**accès au chargeur** : adresse IP (bouton *Chercher* pour la trouver sur le réseau), identifiant, clé locale
   (jamais réaffichée : laisser vide pour la garder), version du protocole ;
-- le **mot de passe** de la page (4 caractères au moins), ou sa suppression.
+- le **mot de passe** de la page (4 caractères au moins), ou sa suppression ;
+- la **langue** (français / anglais).
 
 Ces réglages sont enregistrés dans `reglages.json`, à côté du fichier d'état (`/var/lib/voldt-pilote/` pour le
 service, droits 600, mot de passe haché), et l'emportent sur `voldt.json`. *Revenir au fichier de configuration*
@@ -136,6 +136,15 @@ les efface. Les commandes en ligne (`status`, `tarif`…) ne lisent que `voldt.j
 
 Après la pose d'un mot de passe, le navigateur le demande : nom d'utilisateur indifférent. Mot de passe oublié :
 supprimer `/var/lib/voldt-pilote/reglages.json` (ou y retirer `mot_de_passe`) puis `sudo systemctl restart voldt`.
+
+## Langue
+
+Page web, messages, journal et ligne de commande existent en **français** et en **anglais**. Par ordre de priorité :
+1. l'option `--lang fr|en` (ligne de commande et `serve`) ;
+2. le choix fait dans la page web (*Réglages* → *Langue / Language*), puis `"langue"` dans `voldt.json` ;
+3. la variable d'environnement `VOLDT_LANG`, puis la langue du système (`LANG`) ; à défaut, l'anglais.
+
+`get_key.py` suit `--lang`, `VOLDT_LANG` ou la langue du système.
 
 ## Fonctionnement du mode « charge uniquement en heures creuses »
 
@@ -167,13 +176,16 @@ Ordres : `{"op":"start"}`, `{"op":"stop"}`, `{"op":"amps","value":13}`, `{"op":"
 Réponse : `{"ok": true|false, "message": "…"}`. Avec un mot de passe : `curl -u x:motdepasse …`.
 
 Réglages : `GET /api/settings` (sans la clé ni le mot de passe), `POST /api/settings` avec les seuls champs à changer
-(`heures_creuses`, `ip`, `id`, `key`, `version`, `mot_de_passe`), `POST /api/settings/reset`, `POST /api/scan`.
+(`heures_creuses`, `ip`, `id`, `key`, `version`, `mot_de_passe`, `langue`), `POST /api/settings/reset`, `POST /api/scan`.
 Les `POST` exigent `Content-Type: application/json` (protection contre les requêtes envoyées par d'autres sites).
 
 ## Bon à savoir
 
 - **Une connexion locale à la fois** : le chargeur peut refuser une seconde connexion. Quand le service tourne,
   piloter par sa page web ou son API plutôt qu'avec `voldt.py start / stop / amps`.
+- **Un seul système de pilotage** : si autre chose pilote aussi le chargeur (Home Assistant, un autre service, une
+  seconde copie de cet outil…), leurs ordres se contredisent ; par exemple un *Démarrer* annulé quelques secondes plus
+  tard par l'autre système, signalé « non appliqué ».
 - **Courant** : seuls 8, 10, 13 et 16 A sont acceptés (les autres valeurs sont ignorées par le chargeur, même depuis
   l'appli). Chaque ordre est vérifié par relecture, car le chargeur acquitte aussi ce qu'il ignore.
 - **Démarrer** demande d'envoyer *mode = charge immédiate* et *marche* dans le même message (un simple « marche »
@@ -209,6 +221,7 @@ Les `POST` exigent `Content-Type: application/json` (protection contre les requ�
 | `voldt.example.json` | modèle de configuration |
 | `install.sh`, `voldt.service` | installation du service systemd |
 | `requirements.txt` | dépendances Python |
+| `docs/` | captures d'écran |
 
 `voldt.json`, `devices.json`, `reglages.json` et `etat.json` contiennent des secrets ou un état local : ne pas les partager
 (ils sont exclus par `.gitignore`).
