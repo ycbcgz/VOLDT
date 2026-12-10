@@ -6,3 +6,5 @@ etat.json.tmp
 tuya-qr.png
 __pycache__/
 venv/
+reglages.json
+reglages.json.tmp

@@ -4,7 +4,8 @@ Pilote un chargeur portable **Voldt** (un appareil Tuya) directement sur le rés
 
 - **charge uniquement en heures creuses** : le service coupe la charge en heures pleines et la relance seul au retour
   des heures creuses ; plages HC réglables pour n'importe quel contrat (plages fixes, saisons, week-ends, jours fériés) ;
-- **page web** pour le téléphone : état, puissance, démarrer / arrêter, courant 8 / 10 / 13 / 16 A, mode HC ;
+- **page web** pour le téléphone : état, puissance, démarrer / arrêter, courant 8 / 10 / 13 / 16 A, mode HC, et
+  **réglages** (heures creuses, adresse et clé du chargeur, mot de passe) sans toucher aux fichiers ;
 - **ligne de commande** : `status`, `watch` (mesures en direct), `start`, `stop`, `amps`.
 
 Un seul fichier Python (`voldt.py`) fait tout, avec une seule dépendance (`tinytuya`). Il faut une machine Linux
@@ -50,10 +51,16 @@ Copier `voldt.example.json` en `voldt.json` et remplir `ip`, `id` et `key` :
 | `ecoute` | adresse et port de la page web (`0.0.0.0:8080` : tout le réseau local) |
 | `mot_de_passe` | si rempli, la page web le demande (nom d'utilisateur indifférent). Vide = pas de mot de passe |
 
+Une fois le service installé, tout cela (sauf `ecoute`) se règle aussi depuis la page web, section **Réglages**
+(voir plus bas) : le fichier ne sert alors que de point de départ.
+
 ### Heures creuses
 
 Heures locales du `fuseau` (heure d'été comprise). Une plage `"22:00-06:00"` va de 22:00 inclus à 06:00 exclu et peut
 passer minuit. Le tarif est celui du compteur : vérifier les horaires HC sur sa facture ou son espace client.
+
+Une plage qui finit à minuit s'écrit `"22:00-00:00"`. Une plage vide ou couvrant toute la journée est refusée
+(pour des journées entières, utiliser `week_end` / `jours_feries`).
 
 HC de nuit classiques :
 ```json
@@ -100,7 +107,8 @@ Le script crée un utilisateur système `voldt`, installe `/opt/voldt-pilote/` (
 la configuration dans `/etc/voldt-pilote/voldt.json` (jamais écrasée ensuite), l'état dans `/var/lib/voldt-pilote/` et
 le service systemd `voldt` (démarré au boot, relancé en cas de plantage). Il se relance tel quel pour une mise à jour.
 
-Page de pilotage : **http://IP-de-la-machine:8080/** (à ajouter à l'écran d'accueil du téléphone).
+Page de pilotage : **http://IP-de-la-machine:8080/** (à ajouter à l'écran d'accueil du téléphone ;
+`…/#reglages` ouvre directement les réglages).
 
 ```sh
 systemctl status voldt
@@ -113,17 +121,36 @@ L'horloge de la machine doit être juste : vérifier que la synchronisation NTP 
 Désinstaller : `sudo systemctl disable --now voldt`, puis supprimer `/etc/systemd/system/voldt.service`,
 `/opt/voldt-pilote`, `/etc/voldt-pilote`, `/var/lib/voldt-pilote` et l'utilisateur `voldt`.
 
+## Réglages depuis la page web
+
+La section **Réglages** (repliée en bas de la page) permet de modifier sans redémarrer :
+- les **heures creuses** : plages, saisons (mois cochés + leurs plages), week-ends, jours fériés, fuseau horaire ;
+  la liste des prochains changements HP/HC sert à vérifier le résultat ;
+- l'**accès au chargeur** : adresse IP (bouton *Chercher* pour la trouver sur le réseau), identifiant, clé locale
+  (jamais réaffichée : laisser vide pour la garder), version du protocole ;
+- le **mot de passe** de la page (4 caractères au moins), ou sa suppression.
+
+Ces réglages sont enregistrés dans `reglages.json`, à côté du fichier d'état (`/var/lib/voldt-pilote/` pour le
+service, droits 600, mot de passe haché), et l'emportent sur `voldt.json`. *Revenir au fichier de configuration*
+les efface. Les commandes en ligne (`status`, `tarif`…) ne lisent que `voldt.json`.
+
+Après la pose d'un mot de passe, le navigateur le demande : nom d'utilisateur indifférent. Mot de passe oublié :
+supprimer `/var/lib/voldt-pilote/reglages.json` (ou y retirer `mot_de_passe`) puis `sudo systemctl restart voldt`.
+
 ## Fonctionnement du mode « charge uniquement en heures creuses »
 
 - **En heures pleines**, le service arrête le chargeur et note que la charge est en attente. Le chargeur relance seul
   une charge quand la voiture la demande ou quand on le rebranche au mur, même arrêté : le service coupe donc **sans
   attendre de le voir charger**, dès qu'une voiture est branchée, au retour du chargeur sur le réseau et au passage en
   HP, puis toutes les 30 s s'il n'a pas obéi. Lecture toutes les 2 s quand une voiture est branchée en HP.
-- **Au retour des heures creuses**, il relance la charge en attente.
+- **Au retour des heures creuses**, il relance la charge en attente, et recommence toutes les 30 s tant que le
+  chargeur n'est pas relu « en marche » (il acquitte parfois un ordre qu'il ignore).
 - **Démarrer en heures pleines** programme la charge : elle démarre seule au passage en HC.
-- **Arrêter** annule la reprise ou la programmation.
+- **Arrêter** annule la reprise ou la programmation **jusqu'au débranchement de la voiture** (ou un *Démarrer*) :
+  la charge ne repart pas seule aux heures creuses. En HP, les redémarrages spontanés restent coupés.
 - **Désactiver le mode** pendant une attente relance la charge tout de suite (pour charger exceptionnellement en HP).
 - Voiture débranchée alors que le chargeur est arrêté : il est réarmé (en HC) pour que la prochaine charge parte seule.
+- Le chargeur a changé d'adresse (DHCP) : il est recherché par diffusion et la nouvelle adresse est mémorisée.
 - Le mode et l'attente sont mémorisés : un redémarrage de la machine ne les perd pas.
 
 **Conseil** : brancher le chargeur au mur d'abord, la voiture ensuite. Si on rebranche au mur un chargeur déjà relié à
@@ -138,6 +165,10 @@ curl -X POST http://machine:8080/api/command -H 'Content-Type: application/json'
 ```
 Ordres : `{"op":"start"}`, `{"op":"stop"}`, `{"op":"amps","value":13}`, `{"op":"hc_only","value":true}`.
 Réponse : `{"ok": true|false, "message": "…"}`. Avec un mot de passe : `curl -u x:motdepasse …`.
+
+Réglages : `GET /api/settings` (sans la clé ni le mot de passe), `POST /api/settings` avec les seuls champs à changer
+(`heures_creuses`, `ip`, `id`, `key`, `version`, `mot_de_passe`), `POST /api/settings/reset`, `POST /api/scan`.
+Les `POST` exigent `Content-Type: application/json` (protection contre les requêtes envoyées par d'autres sites).
 
 ## Bon à savoir
 
@@ -179,5 +210,5 @@ Réponse : `{"ok": true|false, "message": "…"}`. Avec un mot de passe : `curl 
 | `install.sh`, `voldt.service` | installation du service systemd |
 | `requirements.txt` | dépendances Python |
 
-`voldt.json`, `devices.json` et `etat.json` contiennent des secrets ou un état local : ne pas les partager
+`voldt.json`, `devices.json`, `reglages.json` et `etat.json` contiennent des secrets ou un état local : ne pas les partager
 (ils sont exclus par `.gitignore`).

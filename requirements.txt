@@ -1,4 +1,4 @@
-tinytuya>=1.13
+tinytuya>=1.13,<2
 # seulement pour get_key.py (récupération de la clé locale, une fois) :
 tuya-device-sharing-sdk
 qrcode

@@ -24,6 +24,7 @@ except ImportError:
 CLIENT_ID = "HA_3y9q4ak7g4ephrvke"  # identifiant public de l'intégration Tuya de Home Assistant
 SCHEMA = "haauthorize"
 OUT = "devices.json"
+QR_PNG = "tuya-qr.png"
 
 
 class _NoopListener:
@@ -41,16 +42,27 @@ def main(user_code):
     qr = qrcode.QRCode(border=2)
     qr.add_data(f"tuyaSmart--qrLogin?token={token}")
     qr.print_ascii(tty=sys.stdout.isatty(), invert=True)
-    qr.make_image().save("tuya-qr.png")
-    print("Scanne ce QR code avec l'appli Tuya Smart / Smart Life (aussi dans tuya-qr.png) puis valide…")
+    try:
+        qr.make_image().save(QR_PNG)
+        print(f"Scanne ce QR code avec l'appli Tuya Smart / Smart Life (aussi dans {QR_PNG}) puis valide…")
+    except OSError:
+        print("Scanne ce QR code avec l'appli Tuya Smart / Smart Life puis valide…")
 
     info = None
-    for _ in range(60):
-        time.sleep(3)
-        ok, res = login.login_result(token, CLIENT_ID, user_code)
-        if ok:
-            info = res
-            break
+    try:
+        for _ in range(60):
+            time.sleep(3)
+            ok, res = login.login_result(token, CLIENT_ID, user_code)
+            if ok:
+                info = res
+                break
+    except KeyboardInterrupt:
+        sys.exit("Interrompu.")
+    finally:
+        try:
+            os.remove(QR_PNG)
+        except OSError:
+            pass
     if not info:
         sys.exit("Pas de validation reçue en 3 min : relance le script.")
 
@@ -66,7 +78,6 @@ def main(user_code):
     fd = os.open(OUT, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump(devices, f, indent=2, ensure_ascii=False, default=str)
-    os.remove("tuya-qr.png")
     print(f"\n{len(devices)} appareil(s) écrit(s) dans {OUT} (contient des secrets : ne pas le partager)\n")
     for d in devices:
         tag = "  ← chargeur" if d["category"] == "qccdz" else ""
