@@ -1,0 +1,18 @@
+{
+  "ip": "192.168.1.50",
+  "id": "IDENTIFIANT_DU_CHARGEUR",
+  "key": "CLE_LOCALE",
+  "version": 3.5,
+
+  "heures_creuses": {
+    "plages": ["22:00-06:00"],
+    "saisons": [],
+    "week_end": false,
+    "jours_feries": false,
+    "fuseau": "Europe/Paris"
+  },
+  "hc_uniquement": true,
+
+  "ecoute": "0.0.0.0:8080",
+  "mot_de_passe": ""
+}

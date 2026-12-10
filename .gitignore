@@ -1,0 +1,8 @@
+# secrets et état local
+voldt.json
+devices.json
+etat.json
+etat.json.tmp
+tuya-qr.png
+__pycache__/
+venv/

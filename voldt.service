@@ -1,0 +1,18 @@
+[Unit]
+Description=Chargeur Voldt : charge en heures creuses et page web de pilotage
+Wants=network-online.target time-sync.target
+After=network-online.target time-sync.target
+
+[Service]
+User=voldt
+ExecStart=/opt/voldt-pilote/venv/bin/python /opt/voldt-pilote/voldt.py --config /etc/voldt-pilote/voldt.json serve --etat /var/lib/voldt-pilote/etat.json
+Restart=always
+RestartSec=20
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/voldt-pilote
+
+[Install]
+WantedBy=multi-user.target
