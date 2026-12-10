@@ -66,7 +66,7 @@ Copy `voldt.example.json` to `voldt.json` and fill in `ip`, `id` and `key`:
 | `langue` | `en` or `fr` (optional, see [Language](#language)) |
 
 Once the service is installed, all of this (except `ecoute`) can also be set from the web page, **Settings**
-section (see below): the file is then only a starting point.
+screen (see below): the file is then only a starting point.
 
 ### Off-peak hours
 
@@ -126,7 +126,7 @@ Uninstall: `sudo systemctl disable --now voldt`, then delete `/etc/systemd/syste
 
 ## Settings from the web page
 
-The **Settings** section (folded at the bottom of the page) changes, without restarting:
+The **Settings** screen (gear icon at the top right) changes, without restarting:
 - **off-peak hours**: time slots (*+ time slot* to add one, ✕ to remove one), whole weekends and public holidays;
   the list of the next peak / off-peak changes lets you check the result;
 - **charger access**: IP address (*Search* button to find it on the network), device ID, local key (never shown

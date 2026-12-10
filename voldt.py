@@ -313,6 +313,24 @@ class Tarif:
         m = dt.hour * 60 + dt.minute
         return any((a <= m < b) if a < b else (m >= a or m < b) for a, b in self.plages)
 
+    def day_segments(self, ts=None):
+        """Créneaux HC de la journée locale contenant `ts`, en minutes depuis minuit : [[début, fin], …] (pour la frise)."""
+        dt = datetime.datetime.fromtimestamp(time.time() if ts is None else ts, self.tz)
+        key = dt.date()
+        if getattr(self, "_day", (None,))[0] != key:
+            segs, start = [], None
+            for m in range(1440):
+                t = datetime.datetime(dt.year, dt.month, dt.day, m // 60, m % 60, tzinfo=self.tz).timestamp()
+                if self.is_hc(t):
+                    start = m if start is None else start
+                elif start is not None:
+                    segs.append([start, m])
+                    start = None
+            if start is not None:
+                segs.append([start, 1440])
+            self._day = (key, segs)
+        return self._day[1], dt.hour * 60 + dt.minute
+
     def next_change(self, ts=None):
         """Heure du prochain changement HP ↔ HC (recherche minute par minute, 8 jours au plus)."""
         ts = time.time() if ts is None else ts
@@ -522,6 +540,7 @@ class Pilote:
         v, a = decode_phase(d[DP_PHASE_A]) if d.get(DP_PHASE_A) else (None, None)
         power = d.get(DP_POWER) if (fresh or d.get(DP_STATE) == CHARGING) else 0
         nxt = tarif.next_change()
+        segs, now_min = tarif.day_segments()
         return {
             "online": self.online, "last_online": self.last_online, "ip": self.c.ip,
             "state": d.get(DP_STATE) if self.online else None,
@@ -532,6 +551,7 @@ class Pilote:
             "tariff": "HC" if tarif.is_hc() else "HP", "next_change": nxt, "next_change_label": tarif.label(nxt),
             "hc_only": self.state["hc_only"], "paused": self.state["paused"], "manual_stop": self.state["manual_stop"],
             "events": [[t, m] for t, m in list(self.events)], "lang": LANG,
+            "hc_today": segs, "now_min": now_min,
         }
 
     def set_charger(self, ip, dev_id, key, version):
@@ -724,154 +744,296 @@ def apply_settings(settings, pilote, before):
 # Page web et API
 # ---------------------------------------------------------------------------------------------
 PAGE = r"""<!DOCTYPE html>
-<html lang="__LANG__"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="__LANG__"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#f4f5f7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0b0d10" media="(prefers-color-scheme: dark)">
 <title>Voldt</title>
 <style>
-:root{color-scheme:light dark;--bg:#f4f5f7;--card:#fff;--fg:#1d2330;--mut:#6b7280;--line:#e3e6ea;--hc:#0f8a5f;--hp:#c2410c;--acc:#2563eb}
-@media(prefers-color-scheme:dark){:root{--bg:#111418;--card:#1b2027;--fg:#e8eaed;--mut:#9aa3ae;--line:#2c333c}}
-*{box-sizing:border-box}body{margin:0;font:16px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--fg)}
-main{max-width:480px;margin:0 auto;padding:16px}h1{font-size:20px;margin:4px 0 14px}
-h3{font-size:15px;margin:18px 0 8px;padding-top:12px;border-top:1px solid var(--line)}h3:first-of-type{border:0;padding-top:0}
-.card{background:var(--card);border-radius:14px;padding:14px 16px;margin-bottom:12px;box-shadow:0 1px 3px #0002}
-.big{font-size:34px;font-weight:650}.mut{color:var(--mut);font-size:14px}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-.pill{display:inline-block;padding:2px 10px;border-radius:99px;color:#fff;font-weight:600;font-size:14px}
-button{flex:1;min-width:70px;padding:12px;border:0;border-radius:10px;font:inherit;font-weight:600;cursor:pointer;
-background:var(--bg);color:var(--fg)}button.on{background:var(--acc);color:#fff}button:disabled{opacity:.5}
-button.sm{flex:0 0 auto;min-width:0;padding:6px 12px;font-size:14px}button.x{flex:0 0 auto;min-width:0;padding:6px 10px;color:var(--hp)}
-#go,#save{background:var(--hc);color:#fff}#halt{background:var(--hp);color:#fff}
-label{display:flex;align-items:center;gap:10px;font-weight:600;margin:6px 0}input[type=checkbox]{width:22px;height:22px;flex:0 0 auto}
-input:not([type=checkbox]),select{font:inherit;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg);min-width:0}
-.fld{display:flex;flex-direction:column;gap:4px;margin:8px 0}.fld input,.fld select{width:100%}
-input[type=time]{width:7.2em}.plage{margin:6px 0}
-summary{font-weight:650;cursor:pointer}details[open] summary{margin-bottom:6px}
-#st::first-letter{text-transform:uppercase}#msg,#cfgmsg{min-height:1.4em}ul{padding-left:18px;margin:6px 0}li{font-size:13px;color:var(--mut)}
-</style></head><body><main>
-<h1><span data-t="title"></span> <span id="tar" class="pill"></span></h1>
-<div class="card"><div id="st" class="big">…</div><div id="meas" class="mut"></div></div>
-<div class="card row"><button id="go" class="ctl" data-t="start"></button><button id="halt" class="ctl" data-t="stop"></button></div>
-<div class="card"><div class="mut" data-t="current"></div><div class="row" id="amps"></div></div>
-<div class="card"><label><input type="checkbox" id="hc" class="ctl"> <span data-t="hc_only"></span></label>
-<div id="plan" class="mut"></div></div>
-<div id="msg" class="mut"></div>
+:root{color-scheme:light dark;
+ --brand:#0e4a96;--brand-ink:#fff;--brand-soft:#e3ebf7;
+ --bg:#f4f5f7;--surface:#fff;--text:#0f1216;--muted:#68707c;--line:#e4e7ec;--peak:#b4541a;--peak-soft:#f6e7dc;
+ --hero:#fff;--hero-text:var(--text);--track:#e9edf2;--radius:18px}
+@media(prefers-color-scheme:dark){:root{
+ --brand:#5b8fe6;--brand-ink:#08101e;--brand-soft:#16233a;
+ --bg:#0b0d10;--surface:#15181d;--text:#eceef1;--muted:#8d95a1;--line:#232830;--peak:#e8935a;--peak-soft:#2b1d14;
+ --hero:#000;--track:#1f242c}}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif}
+main{max-width:460px;margin:0 auto;padding:max(16px,env(safe-area-inset-top)) 16px 40px}
+.num{font-variant-numeric:tabular-nums}
+button{font:inherit;color:inherit;border:0;background:none;cursor:pointer}
+button:disabled{opacity:.45;cursor:default}
+.top{display:flex;align-items:center;gap:10px;margin:4px 2px 18px}
+.top h1{font-size:17px;font-weight:600;letter-spacing:.01em;margin:0;flex:1}
+.chip{display:inline-flex;align-items:center;gap:7px;font-size:13px;font-weight:600;padding:5px 11px;border-radius:99px;background:var(--brand-soft);color:var(--brand)}
+.chip i{width:7px;height:7px;border-radius:50%;background:currentColor}
+.chip.peak{background:var(--peak-soft);color:var(--peak)}
+.icon{width:38px;height:38px;border-radius:50%;display:grid;place-items:center;color:var(--text)}
+.icon:hover{background:var(--surface)}
+.icon svg{width:22px;height:22px}
+.hero{background:var(--hero);color:var(--hero-text);border-radius:var(--radius);padding:22px 20px 20px;margin-bottom:12px}
+@media(prefers-color-scheme:light){.hero{border:1px solid var(--line)}}
+.state{font-size:15px;color:var(--muted);font-weight:500}
+.state b{color:var(--text);font-weight:600;display:inline-block}.state b::first-letter{text-transform:uppercase}
+.power{display:flex;align-items:baseline;gap:6px;margin:6px 0 2px;min-height:62px}
+.power .v{font-size:54px;font-weight:300;letter-spacing:-.02em;line-height:1.1}
+.power .u{font-size:20px;color:var(--muted)}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);margin:14px 0 18px;border-top:1px solid var(--line);padding-top:14px}
+.stats div{font-size:12px;color:var(--muted)}
+.stats div+div{padding-left:14px;border-left:1px solid var(--line)}
+.stats b{display:block;font-size:17px;font-weight:500;color:var(--text);margin-top:2px}
+.primary{width:100%;height:52px;border-radius:99px;background:var(--brand);color:var(--brand-ink);font-weight:600;font-size:16px}
+.primary.stop{background:transparent;color:var(--text);box-shadow:inset 0 0 0 1.5px var(--text)}
+.hint{font-size:13px;color:var(--muted);margin:12px 2px 0;min-height:1em}
+.sec{background:var(--surface);border-radius:var(--radius);padding:16px 18px;margin-bottom:12px}
+.sec h2{font-size:13px;font-weight:600;color:var(--muted);margin:0 0 12px}
+.seg{display:grid;grid-template-columns:repeat(4,1fr);background:var(--track);border-radius:12px;padding:3px}
+.seg button{height:40px;border-radius:10px;font-weight:600;color:var(--muted)}
+.seg button.on{background:var(--surface);color:var(--text);box-shadow:0 1px 2px rgba(0,0,0,.12)}
+@media(prefers-color-scheme:dark){.seg button.on{background:#2a3039}}
+.row{display:flex;align-items:center;gap:14px}
+.row .t{flex:1;font-weight:500}
+.row .t small{display:block;font-weight:400;font-size:13px;color:var(--muted);margin-top:2px}
+.sw{appearance:none;-webkit-appearance:none;width:46px;height:28px;border-radius:99px;background:var(--track);position:relative;flex:0 0 auto;cursor:pointer;margin:0}
+.sw::after{content:"";position:absolute;top:3px;left:3px;width:22px;height:22px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.25)}
+.sw.anim{transition:background .15s}.sw.anim::after{transition:transform .15s}
+.sw:checked{background:var(--brand)}
+.sw:checked::after{transform:translateX(18px)}
+.sw:disabled{opacity:.5}
+.day{margin-top:16px}
+.bar{position:relative;height:10px;border-radius:99px;background:var(--peak-soft);overflow:hidden}
+.bar span{position:absolute;top:0;bottom:0;background:var(--brand)}
+.now{position:relative;height:0}
+.now i{position:absolute;top:-14px;width:2px;height:18px;margin-left:-1px;background:var(--text);border-radius:2px}
+.ticks{display:flex;justify-content:space-between;font-size:11px;color:var(--muted);margin-top:6px}
+.legend{display:flex;gap:16px;font-size:12px;color:var(--muted);margin-top:8px}
+.legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px;vertical-align:-1px}
+.log{list-style:none;margin:0;padding:0}
+.log li{display:flex;gap:12px;font-size:13px;padding:7px 0;border-top:1px solid var(--line)}
+.log li:first-child{border-top:0;padding-top:0}
+.log time{color:var(--muted);flex:0 0 3.2em}
+.log span{display:block}.log span::first-letter{text-transform:uppercase}
+/* réglages */
+#settings{display:none}
+body.cfg #home{display:none}body.cfg #settings{display:block}
+.field{display:block;margin:0 0 14px}
+.field span{display:block;font-size:13px;color:var(--muted);margin-bottom:6px}
+input[type=text],input[type=password],input[type=time],select{width:100%;height:44px;padding:0 12px;border:1px solid var(--line);border-radius:12px;background:var(--bg);color:var(--text);font:inherit}
+input:focus,select:focus{outline:2px solid var(--brand);outline-offset:-1px}
+.slot{display:grid;grid-template-columns:1fr auto 1fr 40px;align-items:center;gap:8px;margin-bottom:8px}
+.slot em{font-style:normal;color:var(--muted)}
+.del{width:40px;height:40px;border-radius:50%;color:var(--muted);display:grid;place-items:center}
+.del:hover{background:var(--track)}
+.link{color:var(--brand);font-weight:600;padding:6px 0}
+.inline{display:flex;gap:8px}.inline input{flex:1}
+.ghost{height:44px;padding:0 16px;border-radius:12px;background:var(--track);font-weight:600}
+.changes{list-style:none;margin:10px 0 0;padding:0;font-size:13px;color:var(--muted)}
+.changes li{padding:3px 0}
+.sec .row+.row{margin-top:14px}
+.muted{font-size:13px;color:var(--muted)}
+.reset{display:block;margin:18px auto 0;color:var(--muted);font-size:14px;text-decoration:underline}
+#toast{position:fixed;left:50%;bottom:max(20px,env(safe-area-inset-bottom));transform:translate(-50%,16px);opacity:0;visibility:hidden;
+ max-width:min(92vw,440px);background:var(--text);color:var(--bg);padding:12px 16px;border-radius:14px;font-size:14px;
+ transition:transform .2s,opacity .2s,visibility .2s;z-index:9}
+#toast.show{transform:translate(-50%,0);opacity:1;visibility:visible}
+#toast.err{background:var(--peak);color:#fff}
+</style></head><body>
+<main>
+<div id="home">
+ <div class="top">
+  <h1 data-t="title"></h1>
+  <span id="tar" class="chip"><i></i><span></span></span>
+  <button class="icon" id="open-cfg" data-ta="settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
+ </div>
 
-<details class="card" id="cfg"><summary data-t="settings"></summary>
-<h3 data-t="hc_title"></h3>
-<div class="mut" data-t="ranges_all"></div>
-<div id="pl-main"></div><button class="sm" id="add-main" data-t="add_range"></button>
-<label><input type="checkbox" id="we"> <span data-t="weekend"></span></label>
-<label><input type="checkbox" id="jf"> <span data-t="holidays"></span></label>
-<div class="mut" data-t="next_changes"></div><ul id="changes"></ul>
-<h3 data-t="charger"></h3>
-<div class="fld"><span class="mut" data-t="ip"></span><div class="row"><input id="ip" inputmode="decimal" style="flex:1">
-<button class="sm" id="scan" data-t="search"></button></div></div>
-<div class="fld"><span class="mut" data-t="devid"></span><input id="devid" autocapitalize="off" autocomplete="off"></div>
-<div class="fld"><span class="mut" data-t="key"></span><input id="key" type="password" autocomplete="new-password"></div>
-<div class="fld"><span class="mut" data-t="version"></span><select id="ver"><option>3.5</option><option>3.4</option><option>3.3</option><option>3.2</option><option>3.1</option></select></div>
-<h3 data-t="pw_title"></h3>
-<div id="pwstate" class="mut"></div>
-<div class="fld"><input id="pw" type="password" autocomplete="new-password" data-tp="pw_ph"></div>
-<label><input type="checkbox" id="pwdel"> <span data-t="pw_del"></span></label>
-<h3>Langue / Language</h3>
-<div class="fld"><select id="lang"><option value="fr">Français</option><option value="en">English</option></select></div>
-<div class="row" style="margin-top:14px"><button id="save" data-t="save"></button></div>
-<div id="cfgmsg" class="mut"></div>
-<div class="row"><button class="sm" id="reset" data-t="reset"></button></div>
-</details>
+ <section class="hero">
+  <div class="state" id="st">…</div>
+  <div class="power num"><span class="v" id="pw"></span><span class="u" id="pwu"></span></div>
+  <div class="stats num">
+   <div><span data-t="voltage"></span><b id="sv">–</b></div>
+   <div><span data-t="current_l"></span><b id="sa">–</b></div>
+   <div><span data-t="temp"></span><b id="stp">–</b></div>
+  </div>
+  <button class="primary ctl" id="main"></button>
+  <div class="hint" id="plan"></div>
+ </section>
 
-<div class="card"><div class="mut" data-t="log"></div><ul id="ev"></ul></div>
-</main><script>
-const L='__LANG__'==='en'?'en':'fr';
-const TXT={fr:{title:'Chargeur',hc:'Heures creuses',hp:'Heures pleines',start:'Démarrer',stop:'Arrêter',current:'Courant de charge',
- hc_only:'Charger uniquement en heures creuses',log:'Journal',settings:'Réglages',hc_title:'Heures creuses',
- ranges_all:'Créneaux d’heures creuses (tous les jours)',add_range:'+ créneau',weekend:'Week-ends entiers en heures creuses',
- holidays:'Jours fériés entiers en heures creuses',
- next_changes:'Prochains changements (selon les réglages enregistrés) :',charger:'Chargeur',ip:'Adresse IP',search:'Chercher',
- devid:'Identifiant (device id)',key:'Clé locale',version:'Version du protocole',pw_title:'Mot de passe de cette page',
- pw_ph:'nouveau mot de passe (inchangé si vide)',pw_del:'Supprimer le mot de passe',save:'Enregistrer',reset:'Revenir au fichier de configuration',
- sending:'Envoi…',offline:'Hors ligne',stopped:' · arrêté',waiting:'(mesure en attente)',last_seen:'vu pour la dernière fois à ',
- never:'jamais vu depuis le démarrage du service',paused:'Charge en attente : reprise automatique aux heures creuses. ',
- manual:'Arrêtée à la main : pas de reprise automatique avant de débrancher la voiture. ',hp_from:'Heures pleines à partir de ',
- hc_from:'Heures creuses à partir de ',unreachable:'Service injoignable',remove:'retirer',
- to_hc:'heures creuses',to_hp:'heures pleines',key_same:'inchangée',key_missing:'à renseigner',pw_set:'Un mot de passe protège cette page.',
- pw_none:'Aucun mot de passe : toute personne sur le réseau local peut piloter le chargeur.',saving:'Enregistrement…',
- confirm_reset:'Effacer les réglages faits ici et revenir au fichier de configuration ?',
- scanning:'Recherche du chargeur sur le réseau (jusqu’à 20 s)…',found:'✓ trouvé à ',found_keep:' (cliquer sur Enregistrer pour garder cette adresse)',
-},
-en:{title:'Charger',hc:'Off-peak',hp:'Peak hours',start:'Start',stop:'Stop',current:'Charging current',
- hc_only:'Charge during off-peak hours only',log:'Log',settings:'Settings',hc_title:'Off-peak hours',
- ranges_all:'Off-peak time slots (every day)',add_range:'+ time slot',weekend:'Whole weekends are off-peak',
- holidays:'Whole public holidays are off-peak (France)',
- next_changes:'Next changes (with the saved settings):',charger:'Charger',ip:'IP address',search:'Search',
- devid:'Device ID',key:'Local key',version:'Protocol version',pw_title:'Password for this page',
- pw_ph:'new password (unchanged if empty)',pw_del:'Remove the password',save:'Save',reset:'Back to the configuration file',
- sending:'Sending…',offline:'Offline',stopped:' · stopped',waiting:'(waiting for a reading)',last_seen:'last seen at ',
- never:'not seen since the service started',paused:'Charging on hold: resumes automatically at off-peak hours. ',
- manual:'Stopped manually: no automatic restart until the car is unplugged. ',hp_from:'Peak hours from ',
- hc_from:'Off-peak hours from ',unreachable:'Service unreachable',remove:'remove',
- to_hc:'off-peak',to_hp:'peak',key_same:'unchanged',key_missing:'required',pw_set:'This page is password-protected.',
- pw_none:'No password: anyone on the local network can control the charger.',saving:'Saving…',
- confirm_reset:'Clear the settings made here and go back to the configuration file?',
- scanning:'Searching for the charger on the network (up to 20 s)…',found:'✓ found at ',found_keep:' (click Save to keep this address)',
-}}[L];
+ <section class="sec">
+  <h2 data-t="max_current"></h2>
+  <div class="seg num" id="amps"></div>
+ </section>
+
+ <section class="sec">
+  <div class="row"><div class="t"><span data-t="hc_only"></span><small id="hcdesc"></small></div>
+   <input type="checkbox" class="sw ctl" id="hc"></div>
+  <div class="day">
+   <div class="bar" id="bar"></div>
+   <div class="now" id="now"><i></i></div>
+   <div class="ticks num"><span>0 h</span><span>6 h</span><span>12 h</span><span>18 h</span><span>24 h</span></div>
+   <div class="legend"><span><i style="background:var(--brand)"></i><span data-t="hc"></span></span><span><i style="background:var(--peak-soft)"></i><span data-t="hp"></span></span></div>
+  </div>
+ </section>
+
+ <section class="sec">
+  <h2 data-t="log"></h2>
+  <ul class="log num" id="ev"></ul>
+ </section>
+</div>
+
+<div id="settings">
+ <div class="top">
+  <button class="icon" id="close-cfg" data-ta="back"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg></button>
+  <h1 data-t="settings"></h1>
+ </div>
+
+ <section class="sec">
+  <h2 data-t="hc_title"></h2>
+  <div id="slots"></div>
+  <button class="link" id="add-slot" data-t="add_range"></button>
+  <div class="row" style="margin-top:14px"><div class="t" data-t="weekend"></div><input type="checkbox" class="sw" id="we"></div>
+  <div class="row"><div class="t" data-t="holidays"></div><input type="checkbox" class="sw" id="jf"></div>
+  <ul class="changes num" id="changes"></ul>
+ </section>
+
+ <section class="sec">
+  <h2 data-t="charger"></h2>
+  <label class="field"><span data-t="ip"></span><div class="inline"><input type="text" id="ip" inputmode="decimal" autocomplete="off"><button class="ghost" id="scan" data-t="search"></button></div></label>
+  <label class="field"><span data-t="devid"></span><input type="text" id="devid" autocapitalize="off" autocomplete="off" spellcheck="false"></label>
+  <label class="field"><span data-t="key"></span><input type="password" id="key" autocomplete="new-password"></label>
+  <label class="field" style="margin:0"><span data-t="version"></span><select id="ver"><option>3.5</option><option>3.4</option><option>3.3</option><option>3.2</option><option>3.1</option></select></label>
+ </section>
+
+ <section class="sec">
+  <h2 data-t="pw_title"></h2>
+  <p class="muted" id="pwstate" style="margin:0 0 12px"></p>
+  <label class="field"><input type="password" id="pw" autocomplete="new-password" data-tp="pw_ph"></label>
+  <div class="row"><div class="t" data-t="pw_del"></div><input type="checkbox" class="sw" id="pwdel"></div>
+ </section>
+
+ <section class="sec">
+  <h2>Langue · Language</h2>
+  <select id="lang"><option value="fr">Français</option><option value="en">English</option></select>
+ </section>
+
+ <button class="primary" id="save" data-t="save"></button>
+ <button class="reset" id="reset" data-t="reset"></button>
+</div>
+</main>
+<div id="toast" role="status"></div>
+<script>
+const L='__LANG__'==='en'?'en':'fr', LOC=L==='en'?'en-GB':'fr-FR';
+const TXT={fr:{title:'Chargeur',hc:'Heures creuses',hp:'Heures pleines',voltage:'Tension',current_l:'Courant',temp:'Température',
+ max_current:'Courant maximal',hc_only:'Charger en heures creuses uniquement',log:'Activité',settings:'Réglages',back:'Retour',
+ start_charge:'Démarrer la charge',stop_charge:'Arrêter la charge',cancel_plan:'Annuler la charge programmée',
+ hc_title:'Créneaux d’heures creuses',add_range:'+ Ajouter un créneau',weekend:'Week-ends entiers en heures creuses',
+ holidays:'Jours fériés entiers en heures creuses',charger:'Chargeur',ip:'Adresse IP',search:'Chercher',devid:'Identifiant (device id)',
+ key:'Clé locale',version:'Version du protocole',pw_title:'Mot de passe de cette page',pw_ph:'Nouveau mot de passe',
+ pw_del:'Supprimer le mot de passe',save:'Enregistrer',reset:'Revenir au fichier de configuration',
+ offline:'Hors ligne',stopped:'arrêté',last_seen:'Vu pour la dernière fois à ',never:'Pas encore vu depuis le démarrage du service',
+ stale:'mesure en attente',paused:'En attente des heures creuses : la charge démarrera à ',
+ manual:'Arrêtée à la main : pas de reprise automatique avant de débrancher la voiture.',
+ hp_from:'Heures pleines à partir de ',hc_from:'Heures creuses à partir de ',unreachable:'Service injoignable',remove:'Retirer',
+ to_hc:'heures creuses',to_hp:'heures pleines',key_same:'Inchangée',key_missing:'À renseigner',pw_set:'Un mot de passe protège cette page.',
+ pw_none:'Aucun mot de passe : toute personne sur le réseau local peut piloter le chargeur.',saving:'Enregistrement…',sending:'Envoi…',
+ confirm_reset:'Effacer les réglages faits ici et revenir au fichier de configuration ?',next:'Prochains changements',
+ scanning:'Recherche du chargeur sur le réseau (jusqu’à 20 s)…',found:'Trouvé à ',found_keep:'. Enregistrer pour garder cette adresse.',
+ hc_on:'La charge est coupée en heures pleines et reprend seule ensuite.',hc_off:'Le chargeur charge à toute heure.',to:'→'},
+en:{title:'Charger',hc:'Off-peak',hp:'Peak',voltage:'Voltage',current_l:'Current',temp:'Temperature',
+ max_current:'Maximum current',hc_only:'Charge during off-peak hours only',log:'Activity',settings:'Settings',back:'Back',
+ start_charge:'Start charging',stop_charge:'Stop charging',cancel_plan:'Cancel scheduled charge',
+ hc_title:'Off-peak time slots',add_range:'+ Add a time slot',weekend:'Whole weekends are off-peak',
+ holidays:'Whole public holidays are off-peak (France)',charger:'Charger',ip:'IP address',search:'Search',devid:'Device ID',
+ key:'Local key',version:'Protocol version',pw_title:'Password for this page',pw_ph:'New password',
+ pw_del:'Remove the password',save:'Save',reset:'Back to the configuration file',
+ offline:'Offline',stopped:'stopped',last_seen:'Last seen at ',never:'Not seen since the service started',
+ stale:'waiting for a reading',paused:'Waiting for off-peak hours: charging will start at ',
+ manual:'Stopped manually: no automatic restart until the car is unplugged.',
+ hp_from:'Peak hours from ',hc_from:'Off-peak hours from ',unreachable:'Service unreachable',remove:'Remove',
+ to_hc:'off-peak',to_hp:'peak',key_same:'Unchanged',key_missing:'Required',pw_set:'This page is password-protected.',
+ pw_none:'No password: anyone on the local network can control the charger.',saving:'Saving…',sending:'Sending…',
+ confirm_reset:'Clear the settings made here and go back to the configuration file?',next:'Next changes',
+ scanning:'Searching for the charger on the network (up to 20 s)…',found:'Found at ',found_keep:'. Save to keep this address.',
+ hc_on:'Charging is cut during peak hours and resumes by itself afterwards.',hc_off:'The charger charges at any time.',to:'→'}}[L];
 const t=k=>TXT[k]??k, $=id=>document.getElementById(id);
-const hm=ts=>new Date(ts*1000).toLocaleTimeString(L==='en'?'en-GB':'fr-FR',{hour:'2-digit',minute:'2-digit'});
+const hm=ts=>new Date(ts*1000).toLocaleTimeString(LOC,{hour:'2-digit',minute:'2-digit'});
+const fmt=(x,d)=>x.toLocaleString(LOC,{minimumFractionDigits:d,maximumFractionDigits:d});
 const el=(tag,props={},...kids)=>{const e=Object.assign(document.createElement(tag),props);e.append(...kids);return e};
 document.querySelectorAll('[data-t]').forEach(e=>e.textContent=t(e.dataset.t));
 document.querySelectorAll('[data-tp]').forEach(e=>e.placeholder=t(e.dataset.tp));
+document.querySelectorAll('[data-ta]').forEach(e=>{e.setAttribute('aria-label',t(e.dataset.ta));e.title=t(e.dataset.ta)});
 document.title=t('title');
-let busy=false;
+let busy=false,last=null,toastT;
+function toast(msg,ok=true){const e=$('toast');e.textContent=msg;e.className='show'+(ok?'':' err');clearTimeout(toastT);toastT=setTimeout(()=>e.className=ok?'':'err',4200)}
 async function post(url,body){const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
  try{return await r.json()}catch(e){return {ok:false,message:'HTTP '+r.status}}}
 [8,10,13,16].forEach(a=>{const b=el('button',{textContent:a+' A',className:'ctl',onclick:()=>cmd('amps',a)});b.dataset.a=a;$('amps').append(b)});
-async function cmd(op,value){busy=true;$('msg').textContent=t('sending');const c=document.querySelectorAll('.ctl');c.forEach(e=>e.disabled=true);
- try{const j=await post('api/command',{op,value});$('msg').textContent=(j.ok?'✓ ':'✗ ')+j.message}catch(e){$('msg').textContent='✗ '+e}
+async function cmd(op,value){busy=true;const c=document.querySelectorAll('.ctl');c.forEach(e=>e.disabled=true);toast(t('sending'));
+ try{const j=await post('api/command',{op,value});toast(j.message,j.ok)}catch(e){toast(String(e),false)}
  busy=false;c.forEach(e=>e.disabled=false);refresh()}
-$('go').onclick=()=>cmd('start');$('halt').onclick=()=>cmd('stop');$('hc').onchange=e=>cmd('hc_only',e.target.checked);
-async function refresh(){if(busy)return;try{const s=await (await fetch('api/status')).json();
- if(s.lang&&s.lang!==L){location.reload();return}
- const p=$('tar');p.textContent=s.tariff==='HC'?t('hc'):t('hp');p.style.background=s.tariff==='HC'?'var(--hc)':'var(--hp)';
- $('st').textContent=s.online?(s.state_label+(s.switch===false?t('stopped'):'')):t('offline');
- $('meas').textContent=s.online?[s.power_w!=null?Math.round(s.power_w)+' W':'',s.voltage?s.voltage.toFixed(0)+' V':'',
-  s.current_a!=null?s.current_a.toLocaleString(L==='en'?'en-GB':'fr-FR',{minimumFractionDigits:1,maximumFractionDigits:1})+' A':'',s.temp!=null?s.temp+' °C':'',s.fresh?'':t('waiting')].filter(Boolean).join(' · ')
-  :(s.last_online?t('last_seen')+hm(s.last_online):t('never'));
- document.querySelectorAll('#amps button').forEach(b=>b.classList.toggle('on',+b.dataset.a===s.amps));
- $('hc').checked=s.hc_only;
- $('plan').textContent=(s.hc_only&&s.paused?t('paused'):'')+(s.manual_stop?t('manual'):'')+
+$('main').onclick=()=>{const s=last;if(!s)return;cmd(s.switch===true||(s.hc_only&&s.paused)?'stop':'start')};
+$('hc').onchange=e=>cmd('hc_only',e.target.checked);
+function render(s){last=s;
+ const p=$('tar');p.className='chip'+(s.tariff==='HC'?'':' peak');p.lastChild.textContent=s.tariff==='HC'?t('hc'):t('hp');
+ const on=s.online;
+ $('st').replaceChildren(on?el('b',{textContent:s.state_label}):el('b',{textContent:t('offline')}),
+  on&&s.switch===false?' · '+t('stopped'):'',on&&!s.fresh?' · '+t('stale'):'');
+ if(on&&s.power_w!=null){const w=+s.power_w;$('pw').textContent=w>=1000?fmt(w/1000,2):fmt(w,0);$('pwu').textContent=w>=1000?'kW':'W'}
+ else{$('pw').textContent='–';$('pwu').textContent=on?'':(s.last_online?t('last_seen')+hm(s.last_online):t('never'))}
+ $('sv').textContent=on&&s.voltage?fmt(s.voltage,0)+' V':'–';
+ $('sa').textContent=on&&s.current_a!=null?fmt(s.current_a,1)+' A':'–';
+ $('stp').textContent=on&&s.temp!=null?s.temp+' °C':'–';
+ const scheduled=s.hc_only&&s.paused, m=$('main');
+ m.textContent=scheduled?t('cancel_plan'):s.switch===true?t('stop_charge'):t('start_charge');
+ m.classList.toggle('stop',scheduled||s.switch===true);m.disabled=!on||busy;
+ $('plan').textContent=scheduled?t('paused')+s.next_change_label:s.manual_stop?t('manual'):
   (s.tariff==='HC'?t('hp_from'):t('hc_from'))+s.next_change_label;
- $('ev').replaceChildren(...s.events.slice(0,12).map(([ts,m])=>el('li',{textContent:hm(ts)+' '+m})));
-}catch(e){$('st').textContent=t('unreachable')}}
+ document.querySelectorAll('#amps button').forEach(b=>{b.classList.toggle('on',+b.dataset.a===s.amps);b.disabled=!on||busy});
+ $('hc').checked=s.hc_only;$('hcdesc').textContent=s.hc_only?t('hc_on'):t('hc_off');
+ $('bar').replaceChildren(...(s.hc_today||[]).map(([a,b])=>el('span',{style:`left:${a/14.4}%;width:${(b-a)/14.4}%`})));
+ $('now').firstChild.style.left=(s.now_min/14.4)+'%';
+ $('ev').replaceChildren(...s.events.slice(0,8).map(([ts,m])=>el('li',{},el('time',{textContent:hm(ts)}),el('span',{textContent:m}))));
+}
+async function refresh(){if(busy)return;try{const s=await (await fetch('api/status')).json();
+ if(s.lang&&s.lang!==L){location.reload();return}render(s)}
+ catch(e){$('st').replaceChildren(el('b',{textContent:t('unreachable')}));$('main').disabled=true}}
 
 // ---- réglages / settings ----
-function plageRow(p){const [a,b]=(p||'22:00-06:00').split('-');
- const r=el('div',{className:'row plage'},el('input',{type:'time',value:a,step:60}),el('span',{textContent:'→'}),
-  el('input',{type:'time',value:b,step:60}),el('button',{className:'x',textContent:'✕',title:t('remove'),onclick:()=>r.remove()}));return r}
-function readPlages(box){return [...box.querySelectorAll('.plage')].map(r=>{const i=r.querySelectorAll('input');return i[0].value+'-'+i[1].value})}
-function fill(c){const h=c.heures_creuses;$('pl-main').replaceChildren(...h.plages.map(plageRow));
+function slotRow(p){const [a,b]=(p||'22:00-06:00').split('-');
+ const r=el('div',{className:'slot num'},el('input',{type:'time',value:a,step:60}),el('em',{textContent:t('to')}),el('input',{type:'time',value:b,step:60}),
+  el('button',{className:'del',title:t('remove'),'aria-label':t('remove'),innerHTML:'<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>',onclick:()=>r.remove()}));return r}
+function readSlots(){return [...document.querySelectorAll('#slots .slot')].map(r=>{const i=r.querySelectorAll('input');return i[0].value+'-'+i[1].value})}
+function fill(c){const h=c.heures_creuses;$('slots').replaceChildren(...h.plages.map(slotRow));
  $('we').checked=h.week_end;$('jf').checked=h.jours_feries;
- $('changes').replaceChildren(...c.changes.map(([ts,l,k])=>el('li',{textContent:l+' → '+(k==='HC'?t('to_hc'):t('to_hp'))})));
+ $('changes').replaceChildren(el('li',{textContent:t('next')}),...c.changes.map(([ts,l,k])=>el('li',{textContent:l+'  '+t('to')+'  '+(k==='HC'?t('to_hc'):t('to_hp'))})));
  $('ip').value=c.ip||'';$('devid').value=c.id||'';$('key').value='';$('key').placeholder=c.key_set?t('key_same'):t('key_missing');
  $('ver').value=String(c.version.toFixed(1));$('pw').value='';$('pwdel').checked=false;$('lang').value=c.langue;
  $('pwstate').textContent=c.password_set?t('pw_set'):t('pw_none');
- $('reset').parentNode.style.display=c.from_web.length?'':'none'}
-async function loadCfg(){try{fill(await (await fetch('api/settings')).json())}catch(e){$('cfgmsg').textContent='✗ '+e}}
-$('cfg').addEventListener('toggle',()=>{if($('cfg').open){$('cfgmsg').textContent='';loadCfg()}});
-$('add-main').onclick=()=>$('pl-main').append(plageRow());
-$('save').onclick=async()=>{const body={heures_creuses:{plages:readPlages($('pl-main')),week_end:$('we').checked,jours_feries:$('jf').checked},
+ $('reset').style.display=c.from_web.length?'':'none'}
+async function loadCfg(){try{fill(await (await fetch('api/settings')).json())}catch(e){toast(String(e),false)}}
+function route(){const cfg=/^#(reglages|settings)$/.test(location.hash);document.body.classList.toggle('cfg',cfg);if(cfg)loadCfg();scrollTo(0,0)}
+addEventListener('hashchange',route);
+$('open-cfg').onclick=()=>location.hash=L==='en'?'settings':'reglages';
+$('close-cfg').onclick=()=>{history.length>1&&/^#/.test(location.hash)?history.back():location.hash=''};
+$('add-slot').onclick=()=>$('slots').append(slotRow());
+$('save').onclick=async()=>{const body={heures_creuses:{plages:readSlots(),week_end:$('we').checked,jours_feries:$('jf').checked},
   ip:$('ip').value.trim(),id:$('devid').value.trim(),version:+$('ver').value,langue:$('lang').value};
  if($('key').value)body.key=$('key').value;
  if($('pwdel').checked)body.mot_de_passe='';else if($('pw').value)body.mot_de_passe=$('pw').value;
- $('cfgmsg').textContent=t('saving');const j=await post('api/settings',body);
- if(j.ok&&j.settings.langue!==L){location.hash='reglages';location.reload();return}
- $('cfgmsg').textContent=(j.ok?'✓ ':'✗ ')+j.message;if(j.ok){fill(j.settings);refresh()}};
+ toast(t('saving'));const j=await post('api/settings',body);
+ if(j.ok&&j.settings.langue!==L){location.reload();return}
+ toast(j.message,j.ok);if(j.ok){fill(j.settings);refresh()}};
 $('reset').onclick=async()=>{if(!confirm(t('confirm_reset')))return;
  const j=await post('api/settings/reset');if(j.ok&&j.settings.langue!==L){location.reload();return}
- $('cfgmsg').textContent=(j.ok?'✓ ':'✗ ')+j.message;if(j.ok){fill(j.settings);refresh()}};
-$('scan').onclick=async()=>{$('scan').disabled=true;$('cfgmsg').textContent=t('scanning');
+ toast(j.message,j.ok);if(j.ok){fill(j.settings);refresh()}};
+$('scan').onclick=async e=>{e.preventDefault();$('scan').disabled=true;toast(t('scanning'));
  const j=await post('api/scan',{id:$('devid').value.trim()});$('scan').disabled=false;
  if(j.ok){$('ip').value=j.ip;if(j.id&&!$('devid').value)$('devid').value=j.id;if(j.version)$('ver').value=String(Number(j.version).toFixed(1))}
- $('cfgmsg').textContent=(j.ok?t('found')+j.ip+t('found_keep'):'✗ '+j.message)};
-if(location.hash==='#reglages'||location.hash==='#settings')$('cfg').open=true;
-refresh();setInterval(refresh,3000);
+ toast(j.ok?t('found')+j.ip+t('found_keep'):j.message,j.ok)};
+// animation seulement quand on touche un interrupteur (pas lors des mises à jour automatiques)
+document.querySelectorAll('.sw').forEach(e=>e.addEventListener('pointerdown',()=>{e.classList.add('anim');setTimeout(()=>e.classList.remove('anim'),400)}));
+route();refresh();setInterval(refresh,3000);
 </script></body></html>"""
 
 

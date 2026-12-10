@@ -61,7 +61,7 @@ Copier `voldt.example.json` en `voldt.json` et remplir `ip`, `id` et `key` :
 | `mot_de_passe` | si rempli, la page web le demande (nom d'utilisateur indifférent). Vide = pas de mot de passe |
 | `langue` | `fr` ou `en` (facultatif, voir [Langue](#langue)) |
 
-Une fois le service installé, tout cela (sauf `ecoute`) se règle aussi depuis la page web, section **Réglages**
+Une fois le service installé, tout cela (sauf `ecoute`) se règle aussi depuis la page web, écran **Réglages**
 (voir plus bas) : le fichier ne sert alors que de point de départ.
 
 ### Heures creuses
@@ -122,7 +122,7 @@ Désinstaller : `sudo systemctl disable --now voldt`, puis supprimer `/etc/syste
 
 ## Réglages depuis la page web
 
-La section **Réglages** (repliée en bas de la page) permet de modifier sans redémarrer :
+L'écran **Réglages** (icône d'engrenage en haut à droite) permet de modifier sans redémarrer :
 - les **heures creuses** : créneaux (*+ créneau* pour en ajouter, ✕ pour en retirer), week-ends et jours fériés
   entiers ; la liste des prochains changements HP/HC sert à vérifier le résultat ;
 - l'**accès au chargeur** : adresse IP (bouton *Chercher* pour la trouver sur le réseau), identifiant, clé locale
